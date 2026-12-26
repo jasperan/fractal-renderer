@@ -8,7 +8,7 @@ import zlib
 import numpy as np
 import pytest
 
-from fractal_renderer import OutputConfig, OutputFormat, RenderConfig, RenderRequest
+from fractal_renderer import ColorConfig, OutputConfig, OutputFormat, RenderConfig, RenderRequest
 from fractal_renderer.output import OutputError, encode_png16, write, write_exr, write_png16
 
 
@@ -111,6 +111,77 @@ def test_encode_png16_validates_shape_and_dtype():
         encode_png16(np.zeros((2, 2), dtype=np.uint16))
     with pytest.raises(TypeError):
         encode_png16(np.zeros((2, 2, 3), dtype=np.float32))
+
+
+def _read_samples(path) -> np.ndarray:
+    ihdr, _chunks, raw = _parse_png(path.read_bytes())
+    h, w = ihdr["height"], ihdr["width"]
+    row_bytes = 1 + w * 6
+    rows = np.frombuffer(raw, dtype=np.uint8).reshape(h, row_bytes)
+    return np.frombuffer(rows[:, 1:].tobytes(), dtype=">u2").reshape(h, w, 3)
+
+
+def test_write_png16_exposure_and_gamma(tmp_path):
+    img = np.full((2, 3, 3), 0.1, dtype=np.float32)
+    base, expo, gam = tmp_path / "base.png", tmp_path / "expo.png", tmp_path / "gam.png"
+    write_png16(img, str(base))
+    write_png16(img, str(expo), exposure=2.0)
+    write_png16(img, str(gam), gamma=2.2)
+    s_base = _read_samples(base).astype(np.float64)
+    s_expo = _read_samples(expo).astype(np.float64)
+    s_gam = _read_samples(gam).astype(np.float64)
+    # exposure multiplies linear light before sRGB encode
+    expected_expo = np.rint(
+        (lambda lin: np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * lin ** (1 / 2.4) - 0.055))(0.2)
+        * 65535
+    )
+    assert abs(s_expo.mean() - expected_expo) <= 1.0
+    assert s_expo.mean() > s_base.mean() + 1000
+    # gamma > 1 brightens midtones
+    assert s_gam.mean() > s_base.mean() + 1000
+    # clipping: exposure 0.25 -> 0.25*4 = 1.0 saturates without overflow
+    clip = tmp_path / "clip.png"
+    write_png16(np.full((2, 2, 3), 0.25, dtype=np.float32), str(clip), exposure=8.0)
+    assert _read_samples(clip).min() >= 65534
+    with pytest.raises(ValueError):
+        write_png16(img, str(tmp_path / "bad.png"), exposure=0.0)
+    with pytest.raises(ValueError):
+        write_png16(img, str(tmp_path / "bad.png"), gamma=-1.0)
+
+
+def test_write_png16_dither_deterministic(tmp_path):
+    # Flat mid-tone exposes the dither: identical bytes across runs, and at
+    # least two distinct sample values in a region (sub-LSB variation).
+    img = np.full((16, 16, 3), 0.25, dtype=np.float32)
+    a, b = tmp_path / "a.png", tmp_path / "b.png"
+    write_png16(img, str(a))
+    write_png16(img, str(b))
+    assert a.read_bytes() == b.read_bytes()
+    samples = _read_samples(a)
+    assert len(np.unique(samples)) >= 2
+    # TPDF amplitude is 1 LSB, so the rounded spread is at most 2 codes
+    assert np.abs(samples.astype(np.int32) - samples[0, 0, 0].astype(np.int32)).max() <= 2
+
+
+def test_write_uses_color_exposure_and_gamma(tmp_path):
+    img = np.full((2, 2, 3), 0.05, dtype=np.float32)
+    req = RenderRequest(
+        color=ColorConfig(exposure=4.0, gamma=1.0),
+        output=OutputConfig(path=str(tmp_path / "t.png"), format=OutputFormat.PNG16),
+    )
+
+    class _R:
+        image = img
+
+    write(req, _R())
+    got = _read_samples(tmp_path / "t.png")
+    expected_lin = 0.2
+    expected_srgb = (
+        12.92 * expected_lin
+        if expected_lin <= 0.0031308
+        else 1.055 * expected_lin ** (1 / 2.4) - 0.055
+    )
+    assert abs(float(got.mean()) - expected_srgb * 65535) <= 1.5
 
 
 def test_write_dispatch_creates_parents(tmp_path):

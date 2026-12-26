@@ -30,6 +30,17 @@ BUILTIN_NAMES = [
     "coral",
     "kali",
     "viridis_like",
+    "aurora",
+    "inferno",
+    "ocean",
+    "sunset",
+    "twilight",
+    "ember",
+    "neon",
+    "pastel",
+    "obsidian",
+    "abyss",
+    "copper",
 ]
 
 
@@ -97,7 +108,7 @@ def test_palette_strip():
     assert digest == GOLDEN_ULTRA_STRIP_SHA256
 
 
-GOLDEN_ULTRA_STRIP_SHA256 = "b13779b4010fc6571dba0e1a1122786e57a3e8bb42ea2a780ea8acf6bf1c3657"
+GOLDEN_ULTRA_STRIP_SHA256 = "3f1050e800f048c773ea69af9bcaf5517c87f1541dd32051348ff32ae812e4df"
 
 
 def _strip_digest() -> str:
@@ -208,3 +219,43 @@ def test_palette_is_immutable():
         p.stops[0, 0] = 0.5
     with pytest.raises(Exception):
         p.name = "other"
+
+
+def test_new_restrained_cyclic_palettes():
+    for name in ("obsidian", "abyss", "copper"):
+        p = get_palette(name)
+        assert p.cyclic and p.space == "srgb"
+        # dark endpoints and identical wrap values
+        start = np.array(sample(p, 0.0))
+        end = np.array(sample(p, 1.0 - 1e-9))
+        assert np.max(start) < 0.05
+        assert np.allclose(start, end, atol=1e-4)
+        # luminance ramps up and back down smoothly without a bright seam
+        lum = [sum(linear_to_srgb(c) for c in sample(p, k / 64)) / 3.0 for k in range(64)]
+        assert max(lum) > 0.35
+        assert max(lum) < 0.95
+
+
+def test_cyclic_seam_tangent_continuity():
+    # A cyclic palette whose seam has a nonzero slope (channels keep moving
+    # through the wrap): one-sided derivatives at t=0 and t=1 must agree.
+    ring = parse_palette(
+        "inline:80,80,80@0.0;200,60,60@0.25;60,200,60@0.5;60,60,200@0.75"
+    )
+    eps = 1e-4
+    s0 = np.array(sample(ring, 0.0))
+    right = (np.array(sample(ring, eps)) - s0) / eps
+    left = (s0 - np.array(sample(ring, 1.0 - eps))) / eps
+    assert np.linalg.norm(right) > 0.1
+    assert np.allclose(right, left, atol=1e-2)
+
+    # Built-in palettes: the seam is a dark local minimum, so the slope there
+    # is ~0 on both sides; stepping away in either direction yields a tiny,
+    # comparable change (no kink: both scales vanish linearly as eps -> 0).
+    for name in ("ultra", "aurora", "pastel", "obsidian", "abyss", "copper"):
+        p = get_palette(name)
+        s0 = np.array(sample(p, 0.0))
+        d_right = np.linalg.norm(np.array(sample(p, 0.001)) - s0)
+        d_left = np.linalg.norm(s0 - np.array(sample(p, 0.999)))
+        assert max(d_right, d_left) < 0.02
+        assert min(d_right, d_left) <= max(d_right, d_left) * 5.0 + 1e-5

@@ -119,6 +119,28 @@ def _stripe_term_nb(zr, zi, freq, width):
     return math.sin(freq * math.atan2(zi, zr) + width * math.log(r))
 
 
+# Stripe average is computed over a sliding window of the most recent orbit
+# points (classic "stripe average coloring" convention).  The window length
+# grows to _STRIPE_WINDOW as the orbit lengthens; averaging the whole orbit
+# instead would wash the stripes out to a flat 0.5 by cancellation.
+_STRIPE_WINDOW = 32
+
+
+@numba.njit(cache=True, inline="always")
+def _stripe_mean_nb(ring, pos, count, freq, width, zr, zi, cap):
+    """Fold one orbit point into the ring buffer and return the window mean."""
+    ring[pos] = _stripe_term_nb(zr, zi, freq, width)
+    pos = pos + 1
+    if pos >= cap:
+        pos = 0
+    if count < cap:
+        count += 1
+    total = 0.0
+    for k in range(count):
+        total += ring[k]
+    return pos, count, total / count
+
+
 @numba.njit(cache=True)
 def _iterate_point(
     formula,
@@ -145,9 +167,11 @@ def _iterate_point(
     """Iterate one point; return (iterations, smooth, zr, zi, stripe, trap, de, iavg)."""
     nan = float("nan")
     trap_min = math.inf
-    stripe_sum = 0.0
-    stripe_count = 0
     sum_re = 0.0
+    stripe_ring = np.empty(_STRIPE_WINDOW, dtype=np.float64)
+    stripe_pos = 0
+    stripe_len = 0
+    stripe_mean = 0.0
 
     # ---------------- Newton ----------------
     if formula == 3:
@@ -156,7 +180,7 @@ def _iterate_point(
             p = 1
         zr = x
         zi = y
-        if has_trap:
+        if has_trap and (zr != 0.0 or zi != 0.0):
             trap_min = _trap_dist_nb(zr, zi, trap_size, trap_shape)
         converged = 0
         step = math.inf
@@ -187,8 +211,10 @@ def _iterate_point(
             zr -= qr
             zi -= qi
             if has_stripe:
-                stripe_sum += _stripe_term_nb(zr, zi, stripe_freq, stripe_width)
-                stripe_count += 1
+                stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
+                    stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
+                    zr, zi, _STRIPE_WINDOW,
+                )
             if has_trap:
                 td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
                 if td < trap_min:
@@ -202,23 +228,36 @@ def _iterate_point(
             ang = math.atan2(zi, zr)
             k_root = int(math.floor(ang * p / (2.0 * math.pi) + 0.5))
             k_root = (k_root % p + p) % p
-            target = (newton_root % p + p) % p
-            if k_root == target:
-                sm = n + (1.0 - step / _NEWTON_EPS)
+            # newton_root < 0: all basins are "escaped"; each root gets its own
+            # palette band by offsetting the smooth count by root index * p.
+            if newton_root < 0:
+                all_basins = True
+                target = 0
+            else:
+                all_basins = False
+                target = (newton_root % p + p) % p
+            if all_basins or k_root == target:
+                # Continuous convergence measure: the Newton step shrinks
+                # quadratically, so -log2(step) grows linearly with n; adding
+                # it to n keeps smooth bands continuous inside each basin
+                # instead of collapsing to flat integer bands.
+                s_eff = step if step > 0.0 else _NEWTON_EPS
+                sm = n - math.log(s_eff / _NEWTON_EPS) / math.log(2.0)
+                if all_basins:
+                    # Each basin shifts the palette by 1/p cycle so all p
+                    # basins get distinct, evenly spaced hues at density 1.
+                    sm += k_root * (20.0 / p)
                 zre = zr if has_zre else nan
                 zim = zi if has_zim else nan
                 if has_stripe:
-                    st = 0.5 + 0.5 * (stripe_sum / stripe_count) if stripe_count > 0 else 0.5
+                    st = 0.5 + 0.5 * stripe_mean if stripe_len > 0 else 0.5
                 else:
                     st = nan
                 tr = trap_min if has_trap else nan
-                if has_de:
-                    if pixel_scale > 0.0 and math.isfinite(pixel_scale):
-                        de = step / pixel_scale
-                    else:
-                        de = math.inf
-                else:
-                    de = nan
+                # Newton has no exterior distance estimate (convergence step
+                # is ~1e-12 px); report NaN so DE coloring falls back to
+                # smooth iteration shading.
+                de = nan
                 return n, sm, zre, zim, st, tr, de, nan
         # interior (wrong basin, non-convergent, or pole)
         zre = nan
@@ -255,7 +294,10 @@ def _iterate_point(
         dzr = 0.0
         dzi = 0.0
 
-    if has_trap:
+    if has_trap and (zr != 0.0 or zi != 0.0):
+        # Seed the trap from z_0 only when it is not the origin: Mandelbrot
+        # and Burning Ship start at z_0 = 0, which lies on the point/cross/
+        # diagonal traps and would pin trap_min to 0 forever.
         trap_min = _trap_dist_nb(zr, zi, trap_size, trap_shape)
 
     escaped = 0
@@ -281,8 +323,10 @@ def _iterate_point(
             zi = 2.0 * u * v + ci_
             r2 = zr * zr + zi * zi
             if has_stripe:
-                stripe_sum += _stripe_term_nb(zr, zi, stripe_freq, stripe_width)
-                stripe_count += 1
+                stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
+                    stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
+                    zr, zi, _STRIPE_WINDOW,
+                )
             if has_trap:
                 td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
                 if td < trap_min:
@@ -330,8 +374,10 @@ def _iterate_point(
             zi = wzi + ci_
             r2 = zr * zr + zi * zi
             if has_stripe:
-                stripe_sum += _stripe_term_nb(zr, zi, stripe_freq, stripe_width)
-                stripe_count += 1
+                stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
+                    stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
+                    zr, zi, _STRIPE_WINDOW,
+                )
             if has_trap:
                 td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
                 if td < trap_min:
@@ -347,7 +393,7 @@ def _iterate_point(
         zre = zr if has_zre else nan
         zim = zi if has_zim else nan
         if has_stripe:
-            st = 0.5 + 0.5 * (stripe_sum / stripe_count) if stripe_count > 0 else 0.5
+            st = 0.5 + 0.5 * stripe_mean if stripe_len > 0 else 0.5
         else:
             st = nan
         tr = trap_min if has_trap else nan
@@ -630,7 +676,13 @@ def get_kernel(cfg: KernelConfig) -> Kernel:
 
 
 def bailout_for(cfg: KernelConfig, mode_hint: ColorConfig | None) -> float:
-    """Squared escape radius: 4 default, 256 for DE, 1e6 for Burning Ship."""
+    """Squared escape radius.
+
+    An explicit positive ``cfg.bailout`` wins; otherwise 1e6 for Burning Ship,
+    256 for distance-estimation coloring, 4 for everything else.
+    """
+    if getattr(cfg, "bailout", 0.0) and float(cfg.bailout) > 0.0:
+        return float(cfg.bailout)
     if Formula(cfg.formula) is Formula.BURNING_SHIP:
         return 1e6
     if mode_hint is not None and ColorMode(mode_hint.mode) is ColorMode.DISTANCE_ESTIMATION:

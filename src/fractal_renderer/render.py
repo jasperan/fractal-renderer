@@ -20,11 +20,63 @@ import mpmath
 import numpy as np
 
 from .config import Formula, RenderRequest
-from .precision import needed_precision, to_mpf
+from .precision import coordinate_precision, needed_precision, to_mpf
 
-__all__ = ["RenderResult", "render", "render_progressive", "tile_iter"]
+__all__ = [
+    "RenderResult",
+    "effective_iterations",
+    "effective_seed",
+    "render",
+    "render_progressive",
+    "tile_iter",
+]
 
 DEEP_ZOOM_THRESHOLD = 1e6  # |zoom| above this routes to the perturbation engine
+
+
+def effective_seed(cfg: "RenderConfig") -> int:
+    """Resolve the AA jitter seed (P0-5).
+
+    ``aa_jitter_seed`` is the explicit per-render override; when it is left at
+    its default 0 the global ``seed`` is used.  Re-rolling ``--seed`` therefore
+    changes the AA jitter (and the output) while an explicit
+    ``aa_jitter_seed`` keeps renders reproducible across seed changes.
+    """
+    return cfg.aa_jitter_seed if cfg.aa_jitter_seed != 0 else cfg.seed
+
+
+def effective_iterations(req: "RenderRequest") -> int:
+    """Iteration budget after auto-scaling (P0-9).
+
+    Deep views (``|zoom| > DEEP_ZOOM_THRESHOLD``) need an iteration budget
+    that grows with depth; we use 500 per decade of zoom beyond 1e6
+    (e.g. zoom 1e20 -> 500 * 20 = 10000).  The configured ``iterations`` is a
+    floor: auto-scaling never lowers it, and it is disabled entirely when
+    ``ViewConfig.auto_iterations`` is false.
+    """
+    it = int(req.view.iterations)
+    if not req.view.auto_iterations:
+        return it
+    zoom = float(abs(to_mpf(req.view.zoom)))
+    if zoom <= DEEP_ZOOM_THRESHOLD:
+        return it
+    return max(it, 500 * int(math.ceil(math.log10(zoom))))
+
+
+def _tier_dims(width: int, height: int, scale: float) -> tuple[int, int]:
+    """Aspect-preserving progressive tier dimensions (P0-6).
+
+    Both dimensions are scaled by the same factor, derived from each other to
+    keep the tier aspect ratio close to the final image's (|w/h - W/H| is
+    kept small; tiny sizes clamp to a 4 px minimum but never exceed the final
+    size, so the last tier is always exactly width x height).
+    """
+    w = max(4, round(width * scale))
+    h = max(4, round(height * scale))
+    target = width / height
+    h = max(4, round(w / target))
+    w = max(4, round(h * target))
+    return max(1, min(width, w)), max(1, min(height, h))
 
 
 @dataclass
@@ -87,15 +139,16 @@ class _SampleGrid:
         self.width = req.render.width
         self.height = req.render.height
         self.aa = max(1, req.render.aa_samples)
-        self.offsets = _aa_offsets(self.aa, req.render.aa_jitter_seed)
-        self.zoom = to_mpf(view.zoom)
-        self.center_re = to_mpf(view.center_re)
-        self.center_im = to_mpf(view.center_im)
-        self.half_h = mpmath.mpf(3) / (2 * self.zoom)
-        self.half_w = self.half_h * self.width / self.height
-        self.dx = 2 * self.half_w / self.width
-        self.dy = 2 * self.half_h / self.height
-        self.dps = needed_precision(self.zoom)
+        self.offsets = _aa_offsets(self.aa, effective_seed(req.render))
+        self.dps = max(coordinate_precision(view), mpmath.mp.dps)
+        with mpmath.workdps(self.dps):
+            self.zoom = to_mpf(view.zoom)
+            self.center_re = to_mpf(view.center_re)
+            self.center_im = to_mpf(view.center_im)
+            self.half_h = mpmath.mpf(3) / (2 * self.zoom)
+            self.half_w = self.half_h * self.width / self.height
+            self.dx = 2 * self.half_w / self.width
+            self.dy = 2 * self.half_h / self.height
 
     def tile_coords(
         self, x0: int, x1: int, y0: int, y1: int, deltas: bool = False
@@ -258,6 +311,11 @@ def render(
 ) -> RenderResult:
     """Render ``req``; tiles are processed in parallel when workers > 1."""
     start = time.perf_counter()
+    # Auto-raise the iteration budget for deep views before anything derived
+    # from it (reference orbit, tiles) is built (P0-9).
+    effective_iterations_ = effective_iterations(req)
+    if effective_iterations_ != int(req.view.iterations):
+        req = replace(req, view=replace(req.view, iterations=effective_iterations_))
     tiles = list(tile_iter(req))
     tiles_total = len(tiles)
     # workers == 0 (auto): run tiles in one process and let numba's prange
@@ -316,6 +374,7 @@ def render(
     summary = {
         "max_iterations": max_iterations,
         "glitched_pixels": glitched_pixels,
+        "effective_iterations": effective_iterations_,
         "seconds": time.perf_counter() - start,
         "engine": _engine_for(req),
     }
@@ -333,24 +392,28 @@ def _tile_task(args: tuple) -> tuple:
 
 
 def render_progressive(req: RenderRequest, path: str) -> Iterator[RenderResult]:
-    """Yield coarse-to-fine previews (1/2^step resolution, doubling each tier).
+    """Yield coarse-to-fine previews, doubling resolution each tier (P0-6).
 
-    The final tier is always the full-resolution render. When
-    ``req.render.progressive`` is set, each tier is written as a 16-bit PNG at
-    ``path`` (the preview converges in place).
+    Tiers start at ``1/2**progressive_step`` of the final size; every tier
+    preserves the final aspect ratio (see :func:`_tier_dims`) so the preview
+    framing never jumps between tiers.  The final tier is always the
+    full-resolution render. When ``req.render.progressive`` is set, each tier
+    is written as a 16-bit PNG at ``path`` (the preview converges in place).
     """
     from .output import write_png16
 
-    step = max(1, req.render.progressive_step)
-    scale = 2.0 ** (-step)
-    while True:
-        w = min(req.render.width, max(1, round(req.render.width * scale)))
-        h = min(req.render.height, max(1, round(req.render.height * scale)))
+    width, height = req.render.width, req.render.height
+    step = max(1, int(req.render.progressive_step))
+    last: tuple[int, int] | None = None
+    for t in range(step, -1, -1):
+        w, h = _tier_dims(width, height, 1.0 / 2**t)
+        if last is not None and (w, h) == last:
+            continue  # minimum-size clamps can produce duplicate tiers
+        last = (w, h)
         tier_req = replace(req, render=replace(req.render, width=w, height=h))
         result = render(tier_req)
         if req.render.progressive:
             write_png16(result.image, path, dict(req.output.metadata))
         yield result
-        if w >= req.render.width and h >= req.render.height:
+        if (w, h) == (width, height):
             break
-        scale = min(1.0, scale * 2.0)

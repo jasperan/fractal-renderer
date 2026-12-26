@@ -61,15 +61,17 @@ from .kernels import (
     _F_JULIA,
     _F_MANDELBROT,
     _F_NEWTON,
+    _STRIPE_WINDOW,
     _de_nb,
     _iterate_point,
     _smooth_nb,
+    _stripe_mean_nb,
     _stripe_term_nb,
     _trap_code,
     _trap_dist_nb,
     bailout_for,
 )
-from .precision import needed_precision, to_mpf
+from .precision import coordinate_precision, needed_precision, to_mpf, to_mpf_at
 
 __all__ = [
     "ReferenceOrbit",
@@ -77,6 +79,7 @@ __all__ = [
     "compute_deltas",
     "glitch_repair",
     "perturbation_grid",
+    "perturbation_orbit",
 ]
 
 # Stop the mpmath reference orbit once |Z| exceeds this.  Escaping reference
@@ -114,6 +117,21 @@ def _ctx_mpf(ctx, v):
     return ctx.mpf(float(v))
 
 
+def _mpow(ctx, zr, zi, p: int):
+    """Complex integer power in mpmath (binary exponentiation)."""
+    rr = ctx.mpf(1)
+    ri = ctx.mpf(0)
+    br = zr
+    bi = zi
+    e = int(p)
+    while e > 0:
+        if e & 1:
+            rr, ri = rr * br - ri * bi, rr * bi + ri * br
+        br, bi = br * br - bi * bi, 2 * br * bi
+        e >>= 1
+    return rr, ri
+
+
 def _compute_orbit(
     z0r,
     z0i,
@@ -124,6 +142,7 @@ def _compute_orbit(
     *,
     abs_formula: bool = False,
     min_abs_limit: float = _ORBIT_ABS_LIMIT,
+    power: int = 2,
 ) -> ReferenceOrbit:
     """Compute an mpmath orbit, bumping precision if |Z| outgrows the budget."""
     max_iter = max(0, int(max_iter))
@@ -144,13 +163,17 @@ def _compute_orbit(
         zis[0] = float(zi)
         max_abs = float(abs(zr) + abs(zi))
         n = 0
+        p = int(power) if int(power) >= 1 else 2
         while n < max_iter:
             if abs_formula:
                 u = abs(zr)
                 v = abs(zi)
                 zr, zi = u * u - v * v + cr_, 2 * u * v + ci_
-            else:
+            elif p == 2:
                 zr, zi = zr * zr - zi * zi + cr_, 2 * zr * zi + ci_
+            else:
+                pr, pi_ = _mpow(ctx, zr, zi, p)
+                zr, zi = pr + cr_, pi_ + ci_
             n += 1
             zrs[n] = float(zr)
             zis[n] = float(zi)
@@ -190,8 +213,9 @@ def reference_orbit(
     ci: "mpmath.mpf",
     max_iter: int,
     precision: int | None = None,
+    power: int = 2,
 ) -> ReferenceOrbit:
-    """High-precision Mandelbrot reference orbit ``Z_0 = 0, Z_{n+1} = Z_n^2 + c``.
+    """High-precision Mandelbrot reference orbit ``Z_0 = 0, Z_{n+1} = Z_n^p + c``.
 
     Working precision is ``max(50, precision or mp.dps)`` digits, bumped
     upward if the orbit grows past the precision budget (roughly
@@ -201,21 +225,231 @@ def reference_orbit(
     and any pixel reaching them is flagged glitched for repair).
     """
     base = precision if precision is not None else max(50, mpmath.mp.dps)
-    return _compute_orbit(0, 0, cr, ci, max_iter, int(base), abs_formula=False)
+    return _compute_orbit(
+        0, 0, cr, ci, max_iter, int(base), abs_formula=False, power=power
+    )
 
 
 def _julia_reference_orbit(
-    center_re, center_im, c_re: float, c_im: float, max_iter: int, precision: int
+    center_re, center_im, c_re: float, c_im: float, max_iter: int, precision: int,
+    power: int = 2,
 ) -> ReferenceOrbit:
     """Reference orbit for Julia: starts at the view center, fixed ``c0``."""
     return _compute_orbit(
-        center_re, center_im, c_re, c_im, max_iter, int(precision), abs_formula=False
+        center_re, center_im, c_re, c_im, max_iter, int(precision),
+        abs_formula=False, power=power,
     )
 
 
 # ---------------------------------------------------------------------------
 # Numba delta iteration
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Double-double helpers (hi + lo pairs) for deep-zoom direct fallbacks
+# (Newton has no polynomial perturbation; Burning Ship/Newton views beyond
+# float64 precision use these, covering ~32 decimal digits, i.e. zoom ~1e28)
+# ---------------------------------------------------------------------------
+
+
+@numba.njit(cache=True, inline="always")
+def _dd_two_sum(a, b):
+    s = a + b
+    bb = s - a
+    e = (a - (s - bb)) + (b - bb)
+    return s, e
+
+
+@numba.njit(cache=True, inline="always")
+def _dd_quick_two_sum(a, b):
+    s = a + b
+    e = b - (s - a)
+    return s, e
+
+
+@numba.njit(cache=True, inline="always")
+def _dd_two_prod(a, b):
+    # Dekker split (no fma available in numba's math): a*b = p + e exactly.
+    p = a * b
+    ca = 134217729.0 * a  # 2^27 + 1
+    ah = ca - (ca - a)
+    al = a - ah
+    cb = 134217729.0 * b
+    bh = cb - (cb - b)
+    bl = b - bh
+    e = ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    return p, e
+
+
+@numba.njit(cache=True, inline="always")
+def _dd_add(ah, al, bh, bl):
+    sh, sl = _dd_two_sum(ah, bh)
+    th, tl = _dd_two_sum(al, bl)
+    sl = sl + th
+    sh, sl = _dd_quick_two_sum(sh, sl)
+    sl = sl + tl
+    return _dd_quick_two_sum(sh, sl)
+
+
+@numba.njit(cache=True, inline="always")
+def _dd_mul(ah, al, bh, bl):
+    ph, pl = _dd_two_prod(ah, bh)
+    pl = pl + ah * bl + al * bh
+    return _dd_quick_two_sum(ph, pl)
+
+
+@numba.njit(cache=True, inline="always")
+def _dd_div(ah, al, bh, bl):
+    q1 = ah / bh
+    ph, pl = _dd_mul(q1, 0.0, bh, bl)
+    rh, rl = _dd_add(ah, al, -ph, -pl)
+    q2 = rh / bh
+    rh, rl = _dd_add(rh, rl, -q2 * bh, 0.0)
+    q3 = rh / bh
+    return _dd_add(q1, 0.0, q2, q3)
+
+
+@numba.njit(cache=True, inline="always")
+def _cpow_nb(zr, zi, p):
+    """Complex integer power by repeated multiplication (small p)."""
+    rr = 1.0
+    ri = 0.0
+    for _ in range(p):
+        rr, ri = rr * zr - ri * zi, rr * zi + ri * zr
+    return rr, ri
+
+
+@numba.njit(cache=True)
+def _newton_dd_one(
+    cr_h, cr_l, ci_h, ci_l, dcr, dci,
+    max_iter, power, newton_root, has_stripe, has_trap, has_iavg,
+    stripe_freq, stripe_width, trap_shape, trap_size,
+):
+    """Newton's method in double-double arithmetic for deep-zoom views.
+
+    Returns (iterations, smooth, stripe, trap, iavg).  ``cr_h + cr_l`` is the
+    view center and ``(dcr, dci)`` the pixel offset (float64, exact for
+    offsets below the center's float resolution).
+    """
+    nan = float("nan")
+    p = power if power >= 1 else 2
+    zr_h, zr_l = _dd_add(cr_h, cr_l, dcr, 0.0)
+    zi_h, zi_l = _dd_add(ci_h, ci_l, dci, 0.0)
+    stripe_sum = 0.0
+    stripe_count = 0
+    sum_re = 0.0
+    trap_min = math.inf
+    converged = 0
+    step = 1e300
+    n = 0
+    while n < max_iter:
+        n += 1
+        # z^(p-1) in double-double
+        pr_h = 1.0
+        pr_l = 0.0
+        pi_h = 0.0
+        pi_l = 0.0
+        for _ in range(p - 1):
+            m1h, m1l = _dd_mul(pr_h, pr_l, zr_h, zr_l)
+            m2h, m2l = _dd_mul(pi_h, pi_l, -zi_h, -zi_l)
+            nr_h, nr_l = _dd_add(m1h, m1l, m2h, m2l)
+            m3h, m3l = _dd_mul(pr_h, pr_l, zi_h, zi_l)
+            m4h, m4l = _dd_mul(pi_h, pi_l, zr_h, zr_l)
+            ni_h, ni_l = _dd_add(m3h, m3l, m4h, m4l)
+            pr_h, pr_l, pi_h, pi_l = nr_h, nr_l, ni_h, ni_l
+        # f = z^p - 1, d = p z^(p-1)
+        m1h, m1l = _dd_mul(pr_h, pr_l, zr_h, zr_l)
+        m2h, m2l = _dd_mul(pi_h, pi_l, -zi_h, -zi_l)
+        zpr_h, zpr_l = _dd_add(m1h, m1l, m2h, m2l)
+        m3h, m3l = _dd_mul(pr_h, pr_l, zi_h, zi_l)
+        m4h, m4l = _dd_mul(pi_h, pi_l, zr_h, zr_l)
+        zpi_h, zpi_l = _dd_add(m3h, m3l, m4h, m4l)
+        fr_h, fr_l = _dd_add(zpr_h, zpr_l, -1.0, 0.0)
+        fi_h, fi_l = zpi_h, zpi_l
+        dr_h, dr_l = pr_h * p, pr_l * p
+        di_h, di_l = pi_h * p, pi_l * p
+        a1h, a1l = _dd_mul(dr_h, dr_l, dr_h, dr_l)
+        a2h, a2l = _dd_mul(di_h, di_l, di_h, di_l)
+        d2_h, d2_l = _dd_add(a1h, a1l, a2h, a2l)
+        if d2_h == 0.0:
+            break
+        b1h, b1l = _dd_mul(fr_h, fr_l, dr_h, dr_l)
+        b2h, b2l = _dd_mul(fi_h, fi_l, di_h, di_l)
+        numr_h, numr_l = _dd_add(b1h, b1l, b2h, b2l)
+        qr_h, qr_l = _dd_div(numr_h, numr_l, d2_h, d2_l)
+        c1h, c1l = _dd_mul(fi_h, fi_l, dr_h, dr_l)
+        c2h, c2l = _dd_mul(fr_h, fr_l, -di_h, -di_l)
+        numi_h, numi_l = _dd_add(c1h, c1l, c2h, c2l)
+        qi_h, qi_l = _dd_div(numi_h, numi_l, d2_h, d2_l)
+        step = abs(qr_h) + abs(qi_h)
+        zr_h, zr_l = _dd_add(zr_h, zr_l, -qr_h, -qr_l)
+        zi_h, zi_l = _dd_add(zi_h, zi_l, -qi_h, -qi_l)
+        zrf = zr_h + zr_l
+        zif = zi_h + zi_l
+        if has_stripe:
+            stripe_sum += _stripe_term_nb(zrf, zif, stripe_freq, stripe_width)
+            stripe_count += 1
+        if has_trap:
+            td = _trap_dist_nb(zrf, zif, trap_size, trap_shape)
+            if td < trap_min:
+                trap_min = td
+        if has_iavg:
+            sum_re += zrf
+        if step < 1e-24:
+            converged = 1
+            break
+    if converged:
+        zrf = zr_h + zr_l
+        zif = zi_h + zi_l
+        ang = math.atan2(zif, zrf)
+        k_root = int(math.floor(ang * p / (2.0 * math.pi) + 0.5))
+        k_root = (k_root % p + p) % p
+        if newton_root < 0:
+            all_basins = True
+            target = 0
+        else:
+            all_basins = False
+            target = (newton_root % p + p) % p
+        if all_basins or k_root == target:
+            s_eff = step if step > 0.0 else 1e-24
+            sm = n - math.log(s_eff / 1e-24) / math.log(2.0)
+            if all_basins:
+                sm += k_root * (20.0 / p)
+            st = 0.5 + 0.5 * (stripe_sum / stripe_count) if (has_stripe and stripe_count > 0) else (0.5 if has_stripe else nan)
+            tr = trap_min if has_trap else nan
+            return n, sm, st, tr, nan
+    iavg = nan
+    if has_iavg and max_iter > 0:
+        mean = sum_re / max_iter
+        iavg = mean - math.floor(mean)
+    tr = trap_min if has_trap else nan
+    st = 0.5 + 0.5 * (stripe_sum / stripe_count) if (has_stripe and stripe_count > 0) else (0.5 if has_stripe else nan)
+    return -1, nan, st, tr, iavg
+
+
+@numba.njit(parallel=True, cache=True)
+def _newton_dd_core(
+    cr_h, cr_l, ci_h, ci_l, dc_r, dc_i,
+    max_iter, power, newton_root, has_stripe, has_trap, has_iavg,
+    stripe_freq, stripe_width, trap_shape, trap_size,
+    it, smooth, stripe, trap, iavg,
+):
+    n = dc_r.size
+    for i in numba.prange(n):
+        res = _newton_dd_one(
+            cr_h, cr_l, ci_h, ci_l, dc_r[i], dc_i[i],
+            max_iter, power, newton_root, has_stripe, has_trap, has_iavg,
+            stripe_freq, stripe_width, trap_shape, trap_size,
+        )
+        it[i] = res[0]
+        smooth[i] = res[1]
+        if has_stripe:
+            stripe[i] = res[2]
+        if has_trap:
+            trap[i] = res[3]
+        if has_iavg:
+            iavg[i] = res[4]
 
 
 @numba.njit(cache=True)
@@ -249,13 +483,12 @@ def _delta_one(
 ):
     nan = float("nan")
     n_ref = zr_ref.size
+    p = power if power >= 1 else 2
 
-    if mode == 2 or mode == 3:
-        # Burning Ship (|Re|, |Im| — not holomorphic) and Newton (rational,
-        # finitely many roots) have no usable single-reference delta
-        # expansion; iterate directly in float64 at center + delta (same
-        # precision limitation as the direct path, ~1e13 zoom; documented in
-        # the module docstring).
+    if mode == 3:
+        # Newton (rational, finitely many roots) has no single-reference
+        # delta expansion; the caller routes deep Newton views through a
+        # higher-precision direct path, and here we iterate at center + delta.
         res = _iterate_point(
             mode,
             center_re + dcr,
@@ -280,7 +513,8 @@ def _delta_one(
         )
         return res
 
-    if mode == 0:
+    if mode == 0 or mode == 2:
+        # Mandelbrot / Burning Ship: c is the pixel parameter.
         zr = 0.0
         zi = 0.0
         dzr = 0.0
@@ -301,10 +535,16 @@ def _delta_one(
     stripe_sum = 0.0
     stripe_count = 0
     sum_re = 0.0
+    stripe_ring = np.empty(_STRIPE_WINDOW, dtype=np.float64)
+    stripe_pos = 0
+    stripe_len = 0
+    stripe_mean = 0.0
 
     full_r = zr_ref[0] + zr
     full_i = zi_ref[0] + zi
-    if has_trap:
+    if has_trap and (full_r != 0.0 or full_i != 0.0):
+        # Skip the origin for Mandelbrot/Burning Ship: z_0 = 0 lies on the
+        # point/cross/diagonal traps and would pin trap_min to 0 forever.
         trap_min = _trap_dist_nb(full_r, full_i, trap_size, trap_shape)
 
     glitch = 0
@@ -315,20 +555,117 @@ def _delta_one(
             break
         Zr = zr_ref[ref_i]
         Zi = zi_ref[ref_i]
-
-        if has_de:
+        if mode == 2 and ref_i == 0:
+            # Reference Z_0 = 0 for Burning Ship: no quadrant signs exist at
+            # the origin, but the step is exact: F(delta) = (|dr| + i|di|)^2.
+            u0 = abs(zr)
+            v0 = abs(zi)
+            zr = u0 * u0 - v0 * v0 + dcr_eff
+            zi = 2.0 * u0 * v0 + dci_eff
+            ref_i += 1
+            iters += 1
+            if ref_i >= n_ref or not valid[ref_i]:
+                glitch = 1
+                break
+            full_r = zr_ref[ref_i] + zr
+            full_i = zi_ref[ref_i] + zi
+            if not (math.isfinite(full_r) and math.isfinite(full_i)):
+                glitch = 1
+                break
+            if has_stripe:
+                stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
+                    stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
+                    full_r, full_i, _STRIPE_WINDOW,
+                )
+            if has_trap:
+                td = _trap_dist_nb(full_r, full_i, trap_size, trap_shape)
+                if td < trap_min:
+                    trap_min = td
+            if has_iavg:
+                sum_re += full_r
+            r2 = full_r * full_r + full_i * full_i
+            if r2 > bailout:
+                escaped = 1
+                break
+            zr2 = zr * zr + zi * zi
+            if r2 < zr2 * (1.0 + glitch_tol):
+                zr = full_r - zr_ref[0]
+                zi = full_i - zi_ref[0]
+                ref_i = 0
+            continue
+        if mode == 2:
+            # Burning Ship z -> (|x| + i|y|)^2 + c.  Writing Z + d = (Zr+zr,
+            # Zi+zi) and the reference signs sr = sign(Zr), si = sign(Zi),
+            # srp = sign(Zr+zr), sip = sign(Zi+zi), the exact difference is
+            #   Re: (Zr+zr)^2 - (Zi+zi)^2 - (Zr^2 - Zi^2)   (no abs in Re!)
+            #   Im: 2*(srp*sip*(Zr+zr)*(Zi+zi) - sr*si*Zr*Zi)
+            # which is exact across quadrant kinks (no glitch needed).
+            sr = 1.0
+            si = 1.0
+            if Zr < 0.0:
+                sr = -1.0
+            if Zi < 0.0:
+                si = -1.0
             fr = Zr + zr
             fi = Zi + zi
-            ndzr = 2.0 * (fr * dzr - fi * dzi)
-            ndzi = 2.0 * (fr * dzi + fi * dzr)
-            if mode == 0:
-                ndzr += 1.0
-            dzr = ndzr
-            dzi = ndzi
-        nzr = 2.0 * (Zr * zr - Zi * zi) + (zr * zr - zi * zi) + dcr_eff
-        nzi = 2.0 * (Zr * zi + Zi * zr) + 2.0 * zr * zi + dci_eff
-        zr = nzr
-        zi = nzi
+            srp = 1.0
+            sip = 1.0
+            if fr < 0.0:
+                srp = -1.0
+            if fi < 0.0:
+                sip = -1.0
+            if has_de:
+                # dF = 2*(p*|Re| + srp*dzr, q*|Im| + sip*dzi) in complex form.
+                p_ = srp * sr
+                q_ = sip * si
+                fr_abs = abs(fr)
+                fi_abs = abs(fi)
+                ndzr = 2.0 * (p_ * fr_abs * dzr - q_ * fi_abs * dzi) + 1.0
+                ndzi = 2.0 * (p_ * fr_abs * dzi + q_ * fi_abs * dzr)
+                dzr = ndzr
+                dzi = ndzi
+            zr = 2.0 * Zr * zr + zr * zr - 2.0 * Zi * zi - zi * zi + dcr_eff
+            zi = 2.0 * (srp * sip * fr * fi - sr * si * Zr * Zi) + dci_eff
+        elif p == 2:
+            if has_de:
+                fr = Zr + zr
+                fi = Zi + zi
+                ndzr = 2.0 * (fr * dzr - fi * dzi)
+                ndzi = 2.0 * (fr * dzi + fi * dzr)
+                if mode == 0:
+                    ndzr += 1.0
+                dzr = ndzr
+                dzi = ndzi
+            nzr = 2.0 * (Zr * zr - Zi * zi) + (zr * zr - zi * zi) + dcr_eff
+            nzi = 2.0 * (Zr * zi + Zi * zr) + 2.0 * zr * zi + dci_eff
+            zr = nzr
+            zi = nzi
+        else:
+            # General power p: (Z+delta)^p - Z^p = sum_{k=1..p} C(p,k)
+            # Z^{p-k} delta^k, evaluated by Horner in delta.
+            if has_de:
+                fr = Zr + zr
+                fi = Zi + zi
+                pr_, pi_ = _cpow_nb(fr, fi, p - 1)
+                ndzr = p * (pr_ * dzr - pi_ * dzi)
+                ndzi = p * (pr_ * dzi + pi_ * dzr)
+                if mode == 0:
+                    ndzr += 1.0
+                dzr = ndzr
+                dzi = ndzi
+            acc_r = 1.0
+            acc_i = 0.0
+            for kk in range(p - 1, 0, -1):
+                ar = acc_r * zr - acc_i * zi
+                ai = acc_r * zi + acc_i * zr
+                zpr, zpi = _cpow_nb(Zr, Zi, p - kk)
+                comb = 1.0
+                for jj in range(kk):
+                    comb = comb * (p - jj) / (jj + 1)
+                acc_r = ar + comb * zpr
+                acc_i = ai + comb * zpi
+            zr = acc_r * zr - acc_i * zi + dcr_eff
+            zi = acc_r * zi + acc_i * zr + dci_eff
 
         ref_i += 1
         iters += 1
@@ -341,8 +678,10 @@ def _delta_one(
             glitch = 1
             break
         if has_stripe:
-            stripe_sum += _stripe_term_nb(full_r, full_i, stripe_freq, stripe_width)
-            stripe_count += 1
+            stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
+                stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
+                full_r, full_i, _STRIPE_WINDOW,
+            )
         if has_trap:
             td = _trap_dist_nb(full_r, full_i, trap_size, trap_shape)
             if td < trap_min:
@@ -369,7 +708,7 @@ def _delta_one(
         zre = full_r if has_zre else nan
         zim = full_i if has_zim else nan
         if has_stripe:
-            st = 0.5 + 0.5 * (stripe_sum / stripe_count) if stripe_count > 0 else 0.5
+            st = 0.5 + 0.5 * stripe_mean if stripe_len > 0 else 0.5
         else:
             st = nan
         tr = trap_min if has_trap else nan
@@ -671,6 +1010,7 @@ def _orbit_for_pixel(
 ) -> ReferenceOrbit:
     """Build a reference orbit at ``center + delta`` for the given formula."""
     formula = Formula(formula)
+    power = int(kcfg.power)
     if formula is Formula.JULIA:
         ctx = mpmath.MPContext()
         ctx.dps = max(50, precision + 4)
@@ -684,6 +1024,7 @@ def _orbit_for_pixel(
             max_iter,
             precision,
             abs_formula=False,
+            power=power,
         )
     # Mandelbrot / Burning Ship: the parameter c is the pixel coordinate.
     ctx = mpmath.MPContext()
@@ -698,6 +1039,7 @@ def _orbit_for_pixel(
         max_iter,
         precision,
         abs_formula=(formula is Formula.BURNING_SHIP),
+        power=power,
     )
 
 
@@ -741,9 +1083,9 @@ def glitch_repair(
     max_iter = int(view.iterations)
     base_ref_iters = int(view.max_reference_iterations) or max_iter
     zoom = to_mpf(view.zoom)
-    precision = needed_precision(zoom)
-    center_re = to_mpf(view.center_re)
-    center_im = to_mpf(view.center_im)
+    precision = coordinate_precision(view)
+    center_re = to_mpf_at(view.center_re, precision)
+    center_im = to_mpf_at(view.center_im, precision)
     bail = float(bailout) if bailout is not None else bailout_for(kcfg, cfg.color)
     pixel_scale = _pixel_scale_for(cfg)
     c_re = float(kcfg.c_re)
@@ -755,8 +1097,11 @@ def glitch_repair(
         glitched = np.flatnonzero(stats["iterations"] == -2)
         if glitched.size == 0:
             break
+        # A repair reference must be long enough to cover the pixel's own
+        # orbit, so never start below the view's iteration budget (a small
+        # max_reference_iterations must not make repair fail wholesale).
         new_max_iter = min(
-            base_ref_iters * (2 ** (round_i + 1)),
+            max(base_ref_iters * (2 ** (round_i + 1)), max_iter),
             max_iter * 64 + base_ref_iters,
         )
         # Try each glitched pixel as a seed until one resolves something.
@@ -829,15 +1174,23 @@ def perturbation_orbit(cfg: RenderRequest) -> ReferenceOrbit | None:
     kcfg = cfg.kernel
     formula = Formula(kcfg.formula)
     zoom = to_mpf(view.zoom)
-    precision = needed_precision(zoom)
+    precision = coordinate_precision(view)
     max_ref = int(view.max_reference_iterations) or int(view.iterations)
-    center_re = to_mpf(view.center_re)
-    center_im = to_mpf(view.center_im)
+    center_re = to_mpf_at(view.center_re, precision)
+    center_im = to_mpf_at(view.center_im, precision)
+    power = int(kcfg.power)
     if formula is Formula.MANDELBROT:
-        return reference_orbit(center_re, center_im, max_ref, precision=precision)
+        return reference_orbit(
+            center_re, center_im, max_ref, precision=precision, power=power
+        )
     if formula is Formula.JULIA:
         return _julia_reference_orbit(
-            center_re, center_im, float(kcfg.c_re), float(kcfg.c_im), max_ref, precision
+            center_re, center_im, float(kcfg.c_re), float(kcfg.c_im), max_ref,
+            precision, power=power,
+        )
+    if formula is Formula.BURNING_SHIP:
+        return _compute_orbit(
+            0, 0, center_re, center_im, max_ref, precision, abs_formula=True
         )
     return None
 
@@ -868,25 +1221,63 @@ def perturbation_grid(
     kcfg = cfg.kernel
     formula = Formula(kcfg.formula)
     zoom = to_mpf(view.zoom)
-    precision = needed_precision(zoom)
+    precision = coordinate_precision(view)
     max_iter = int(view.iterations)
     max_ref = int(view.max_reference_iterations) or max_iter
-    center_re = to_mpf(view.center_re)
-    center_im = to_mpf(view.center_im)
+    center_re = to_mpf_at(view.center_re, precision)
+    center_im = to_mpf_at(view.center_im, precision)
     bail = bailout_for(kcfg, cfg.color)
     pixel_scale = _pixel_scale_for(cfg)
     c_re = float(kcfg.c_re)
     c_im = float(kcfg.c_im)
 
     if orbit is None:
+        power = int(kcfg.power)
         if formula is Formula.MANDELBROT:
-            orbit = reference_orbit(center_re, center_im, max_ref, precision=precision)
+            orbit = reference_orbit(
+                center_re, center_im, max_ref, precision=precision, power=power
+            )
         elif formula is Formula.JULIA:
             orbit = _julia_reference_orbit(
-                center_re, center_im, c_re, c_im, max_ref, precision
+                center_re, center_im, c_re, c_im, max_ref, precision, power=power
+            )
+        elif formula is Formula.BURNING_SHIP:
+            orbit = _compute_orbit(
+                0, 0, center_re, center_im, max_ref, precision, abs_formula=True
             )
         else:
             orbit = None
+
+    if formula is Formula.NEWTON:
+        # Newton is rational with no polynomial perturbation; run a
+        # double-double direct iteration (~32 digits, zoom ~1e28) seeded with
+        # the full-precision center split into hi+lo float64 parts.
+        with mpmath.workdps(precision + 10):
+            hi = float(center_re)
+            cr_l = float(center_re - mpmath.mpf(hi))
+            hi_i = float(center_im)
+            ci_l = float(center_im - mpmath.mpf(hi_i))
+        has_stripe = "stripe" in stats_needed
+        has_trap = "trap" in stats_needed
+        has_iavg = "interior_avg" in stats_needed
+        stripe_arr = stats["stripe"] if has_stripe else np.empty(0)
+        trap_arr = stats["trap"] if has_trap else np.empty(0)
+        iavg_arr = stats["interior_avg"] if has_iavg else np.empty(0)
+        _newton_dd_core(
+            hi, cr_l, hi_i, ci_l, cr_vec, ci_vec,
+            max_iter, int(kcfg.power), int(kcfg.newton_root),
+            has_stripe, has_trap, has_iavg,
+            float(cfg.color.stripe_frequency), float(cfg.color.stripe_width),
+            _trap_code(cfg.color.trap_shape), float(cfg.color.trap_size),
+            stats["iterations"], stats["smooth"], stripe_arr, trap_arr, iavg_arr,
+        )
+        if has_stripe:
+            stats["stripe"] = stripe_arr
+        if has_trap:
+            stats["trap"] = trap_arr
+        if has_iavg:
+            stats["interior_avg"] = iavg_arr
+        return stats
 
     stats = _call_delta_core(
         _formula_mode(formula),

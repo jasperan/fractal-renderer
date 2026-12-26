@@ -16,7 +16,7 @@ The IEC 61966-2-1 sRGB transfer functions :func:`srgb_to_linear` and
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
@@ -64,6 +64,9 @@ class Palette:
     stops: np.ndarray  # (N, 4) float64: [r, g, b, position], sorted by position
     cyclic: bool
     space: Literal["srgb", "linear"] = "srgb"
+    _tangents: np.ndarray | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         stops = np.array(self.stops, dtype=np.float64, copy=True)
@@ -86,6 +89,9 @@ class Palette:
         stops = np.ascontiguousarray(stops[order])
         stops.flags.writeable = False
         object.__setattr__(self, "stops", stops)
+        tangents = _compute_tangents(stops, self.cyclic)
+        tangents.flags.writeable = False
+        object.__setattr__(self, "_tangents", tangents)
 
     def _key(self) -> tuple:
         return (self.name, self.cyclic, self.space, self.stops.tobytes())
@@ -102,7 +108,10 @@ def sample(p: Palette, t: float) -> tuple[float, float, float]:
 
     Pure and deterministic.  For cyclic palettes ``t`` wraps modulo 1
     (negative values included); non-cyclic palettes clamp ``t`` to the stop
-    range.  Interpolation happens in the palette's space (see :class:`Palette`).
+    range.  Interpolation is a monotone cubic Hermite spline (Fritsch-Carlson
+    / PCHIP tangents) in the palette's space, so channels never overshoot
+    their stop values and cyclic palettes are C1-continuous across the wrap
+    seam.
     """
     stops = p.stops
     n = stops.shape[0]
@@ -112,38 +121,160 @@ def sample(p: Palette, t: float) -> tuple[float, float, float]:
     if p.cyclic:
         tt = t - math.floor(t)  # wrap into [0, 1), also for negative t
         last = float(stops[-1, 3])
-        if tt >= last:  # wrap segment: last stop -> first stop over [last, 1)
-            span = 1.0 - last
-            f = (tt - last) / span if span > 0.0 else 0.0
-            return _lerp(p, stops[-1], stops[0], f)
+        if last < 1.0 and tt >= last:
+            # Wrap segment: last stop -> first stop over [last, 1).
+            i, j = n - 1, 0
+            width = 1.0 - last
+            f = (tt - last) / width if width > 0.0 else 0.0
+        else:
+            i = int(np.searchsorted(stops[:, 3], tt, side="right")) - 1
+            i = min(max(i, 0), n - 2)
+            j = i + 1
+            width = float(stops[j, 3]) - float(stops[i, 3])
+            f = (
+                0.0
+                if width <= 0.0
+                else min(max((tt - float(stops[i, 3])) / width, 0.0), 1.0)
+            )
     else:
         tt = min(max(t, 0.0), 1.0)
-
-    i = int(np.searchsorted(stops[:, 3], tt, side="right")) - 1
-    if i < 0:
-        i = 0
-    elif i > n - 2:
-        i = n - 2
-    p0 = float(stops[i, 3])
-    width = float(stops[i + 1, 3]) - p0
-    f = 0.0 if width <= 0.0 else min(max((tt - p0) / width, 0.0), 1.0)
-    return _lerp(p, stops[i], stops[i + 1], f)
-
-
-def _lerp(p: Palette, a: np.ndarray, b: np.ndarray, f: float) -> tuple[float, float, float]:
-    """Interpolate two stop rows in the palette's space; return linear RGB."""
-    if p.space == "srgb":
-        # Interpolate the sRGB-encoded channels, then convert to linear.
-        return (
-            srgb_to_linear(float(a[0]) + f * (float(b[0]) - float(a[0]))),
-            srgb_to_linear(float(a[1]) + f * (float(b[1]) - float(a[1]))),
-            srgb_to_linear(float(a[2]) + f * (float(b[2]) - float(a[2]))),
+        i = int(np.searchsorted(stops[:, 3], tt, side="right")) - 1
+        i = min(max(i, 0), n - 2)
+        j = i + 1
+        width = float(stops[j, 3]) - float(stops[i, 3])
+        f = (
+            0.0
+            if width <= 0.0
+            else min(max((tt - float(stops[i, 3])) / width, 0.0), 1.0)
         )
-    return (
-        float(a[0]) + f * (float(b[0]) - float(a[0])),
-        float(a[1]) + f * (float(b[1]) - float(a[1])),
-        float(a[2]) + f * (float(b[2]) - float(a[2])),
+
+    if width <= 0.0:
+        return _finish(p, float(stops[i, 0]), float(stops[i, 1]), float(stops[i, 2]))
+    assert p._tangents is not None
+    return _hermite(p, stops[i], stops[j], p._tangents[i], p._tangents[j], width, f)
+
+
+def _pchip_tangent(
+    h_prev: float, h_next: float, d_prev: np.ndarray, d_next: np.ndarray
+) -> np.ndarray:
+    """Fritsch-Carlson weighted harmonic mean of neighboring secant slopes."""
+    w1 = 2.0 * h_next + h_prev
+    w2 = h_next + 2.0 * h_prev
+    with np.errstate(divide="ignore", invalid="ignore"):
+        m = (w1 + w2) / (w1 / d_prev + w2 / d_next)
+    ok = (d_prev * d_next > 0.0) & np.isfinite(m)
+    return np.where(ok, m, 0.0)
+
+
+def _endpoint_tangent(
+    h0: float, h1: float, d0: np.ndarray, d1: np.ndarray
+) -> np.ndarray:
+    """Shape-preserving one-sided three-point tangent for a spline endpoint."""
+    if h0 + h1 <= 0.0:
+        return np.zeros(3)
+    m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+    m = np.where(np.sign(m) != np.sign(d0), 0.0, m)
+    limit = 3.0 * np.abs(d0)
+    m = np.where(
+        (np.sign(d0) != np.sign(d1)) & (np.abs(m) > limit),
+        np.sign(d0) * limit,
+        m,
     )
+    return m
+
+
+def _tangents_open(x: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    """Monotone cubic tangents for a non-cyclic stop table."""
+    n = x.shape[0]
+    m = np.zeros((n, 3), dtype=np.float64)
+    if n < 2:
+        return m
+    h = np.diff(x)
+    dy = np.diff(ys, axis=0)
+    d = np.zeros((n - 1, 3), dtype=np.float64)
+    valid = h > 0.0
+    d[valid] = dy[valid] / h[valid, None]
+    if n == 2:
+        m[0] = d[0]
+        m[1] = d[0]
+        return m
+    for k in range(1, n - 1):
+        if h[k - 1] > 0.0 and h[k] > 0.0:
+            m[k] = _pchip_tangent(h[k - 1], h[k], d[k - 1], d[k])
+    m[0] = _endpoint_tangent(h[0], h[1], d[0], d[1])
+    m[-1] = _endpoint_tangent(h[-1], h[-2], d[-1], d[-2])
+    return m
+
+
+def _tangents_cyclic(
+    x: np.ndarray, ys: np.ndarray, closed_duplicate: bool
+) -> np.ndarray:
+    """Periodic PCHIP tangents so the wrap seam is C1-continuous."""
+    n = x.shape[0]
+    tang = np.zeros((n, 3), dtype=np.float64)
+    m_ring = n - 1 if closed_duplicate else n
+    if m_ring < 2:
+        return tang
+    xs = x[:m_ring]
+    yrs = ys[:m_ring]
+    h_next = np.empty(m_ring, dtype=np.float64)
+    h_next[:-1] = np.diff(xs)
+    h_next[-1] = xs[0] + 1.0 - xs[-1]
+    d_next = np.zeros((m_ring, 3), dtype=np.float64)
+    dy = np.empty((m_ring, 3), dtype=np.float64)
+    dy[:-1] = yrs[1:] - yrs[:-1]
+    dy[-1] = yrs[0] - yrs[-1]
+    valid = h_next > 0.0
+    d_next[valid] = dy[valid] / h_next[valid, None]
+    for k in range(m_ring):
+        kp = (k - 1) % m_ring
+        if h_next[kp] > 0.0 and h_next[k] > 0.0:
+            tang[k] = _pchip_tangent(h_next[kp], h_next[k], d_next[kp], d_next[k])
+    if closed_duplicate:
+        tang[n - 1] = tang[0]
+    return tang
+
+
+def _compute_tangents(stops: np.ndarray, cyclic: bool) -> np.ndarray:
+    """Per-stop cubic Hermite tangents (dy/dposition) in stored channel space."""
+    x = stops[:, 3]
+    ys = stops[:, :3]
+    if not cyclic:
+        return _tangents_open(x, ys)
+    closed_duplicate = bool(
+        x[-1] >= 1.0 - 1e-12
+        and stops.shape[0] > 1
+        and np.allclose(ys[-1], ys[0], atol=1e-12, rtol=0.0)
+    )
+    return _tangents_cyclic(x, ys, closed_duplicate)
+
+
+def _hermite(
+    p: Palette,
+    a: np.ndarray,
+    b: np.ndarray,
+    ma: np.ndarray,
+    mb: np.ndarray,
+    width: float,
+    f: float,
+) -> tuple[float, float, float]:
+    """Evaluate a cubic Hermite segment in the palette's space; return linear RGB."""
+    f2 = f * f
+    f3 = f2 * f
+    h00 = 2.0 * f3 - 3.0 * f2 + 1.0
+    h10 = f3 - 2.0 * f2 + f
+    h01 = -2.0 * f3 + 3.0 * f2
+    h11 = f3 - f2
+    vals = []
+    for ch in range(3):
+        v = (
+            h00 * float(a[ch])
+            + h10 * width * float(ma[ch])
+            + h01 * float(b[ch])
+            + h11 * width * float(mb[ch])
+        )
+        vals.append(min(max(v, 0.0), 1.0))
+    return _finish(p, vals[0], vals[1], vals[2])
 
 
 def _finish(p: Palette, r: float, g: float, b: float) -> tuple[float, float, float]:
@@ -441,6 +572,45 @@ _PASTEL = _rgb255_stops([
     (240, 225, 235, 1.00),
 ])
 
+# Restrained artist-grade cyclic palettes: dark endpoints so the wrap sits at a
+# shadow, smooth luminance ramps, muted saturation.
+_OBSIDIAN = _rgb255_stops([
+    (4, 6, 12, 0.00),
+    (10, 18, 34, 0.10),
+    (14, 44, 66, 0.24),
+    (18, 92, 104, 0.38),
+    (72, 140, 132, 0.50),
+    (196, 148, 70, 0.64),
+    (246, 208, 120, 0.74),
+    (150, 92, 44, 0.86),
+    (40, 28, 22, 0.94),
+    (4, 6, 12, 1.00),
+])
+
+_ABYSS = _rgb255_stops([
+    (2, 3, 6, 0.00),
+    (8, 8, 24, 0.12),
+    (24, 16, 64, 0.26),
+    (20, 60, 110, 0.40),
+    (20, 130, 150, 0.54),
+    (90, 200, 210, 0.68),
+    (214, 245, 250, 0.80),
+    (110, 170, 200, 0.90),
+    (2, 3, 6, 1.00),
+])
+
+_COPPER = _rgb255_stops([
+    (8, 5, 4, 0.00),
+    (34, 18, 12, 0.14),
+    (96, 44, 22, 0.30),
+    (170, 86, 38, 0.46),
+    (224, 138, 66, 0.60),
+    (248, 202, 128, 0.74),
+    (255, 236, 196, 0.84),
+    (150, 96, 60, 0.93),
+    (8, 5, 4, 1.00),
+])
+
 BUILTIN_PALETTES: dict[str, Palette] = {
     "ultra": Palette("ultra", _ULTRA, cyclic=True, space="srgb"),
     "sky": Palette("sky", _SKY, cyclic=True, space="srgb"),
@@ -458,6 +628,9 @@ BUILTIN_PALETTES: dict[str, Palette] = {
     "ember": Palette("ember", _EMBER, cyclic=True, space="srgb"),
     "neon": Palette("neon", _NEON, cyclic=True, space="srgb"),
     "pastel": Palette("pastel", _PASTEL, cyclic=True, space="srgb"),
+    "obsidian": Palette("obsidian", _OBSIDIAN, cyclic=True, space="srgb"),
+    "abyss": Palette("abyss", _ABYSS, cyclic=True, space="srgb"),
+    "copper": Palette("copper", _COPPER, cyclic=True, space="srgb"),
 }
 
 

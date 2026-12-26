@@ -9,6 +9,7 @@ zoom, Julia c) are kept verbatim as strings when supplied as strings.
 from __future__ import annotations
 
 import dataclasses
+import enum
 import os
 import tomllib
 from typing import Any, NoReturn
@@ -70,8 +71,12 @@ _FLOAT_FIELDS = {
     ("color", "stripe_frequency"),
     ("color", "stripe_width"),
     ("color", "trap_size"),
+    ("color", "exposure"),
+    ("color", "gamma"),
+    ("color", "de_octaves"),
+    ("kernel", "bailout"),
 }
-_BOOL_FIELDS = {("render", "progressive")}
+_BOOL_FIELDS = {("render", "progressive"), ("view", "auto_iterations")}
 _HP_FIELDS = {
     ("kernel", "c_re"),
     ("kernel", "c_im"),
@@ -188,6 +193,18 @@ def _section_config(section: str, data: Any) -> Any:
 
 
 def _validate_request(req: RenderRequest) -> None:
+    if req.color.exposure <= 0:
+        raise ConfigError(f"exposure: must be > 0, got {req.color.exposure}")
+    if req.color.gamma <= 0:
+        raise ConfigError(f"gamma: must be > 0, got {req.color.gamma}")
+    if req.color.de_octaves < 0:
+        raise ConfigError(f"de_octaves: must be >= 0, got {req.color.de_octaves}")
+    if req.kernel.bailout < 0:
+        raise ConfigError(f"bailout: must be >= 0, got {req.kernel.bailout}")
+    if req.render.progressive_step < 1:
+        raise ConfigError(
+            f"progressive_step: must be >= 1, got {req.render.progressive_step}"
+        )
     if req.render.width < 1:
         raise ConfigError(f"width: must be >= 1, got {req.render.width}")
     if req.render.height < 1:
@@ -209,6 +226,12 @@ def _validate_request(req: RenderRequest) -> None:
     zoom = to_mpf(req.view.zoom)
     if zoom <= 0:
         raise ConfigError(f"zoom: must be positive, got {req.view.zoom!r}")
+    if req.kernel.power < 1:
+        raise ConfigError(f"power: must be >= 1, got {req.kernel.power}")
+    if req.render.aa_jitter_seed < 0:
+        raise ConfigError(
+            f"aa_jitter_seed: must be >= 0, got {req.render.aa_jitter_seed}"
+        )
 
 
 def _load_toml(path: str) -> RenderRequest:
@@ -316,6 +339,13 @@ def render(
     ),
     formula: str | None = typer.Option(None, "--formula", help="mandelbrot|julia|burning_ship|newton"),
     center: str | None = typer.Option(None, "--center", help="Center as RE,IM (decimals preserved as strings)."),
+    julia_c: str | None = typer.Option(
+        None, "--julia-c", help="Julia constant as RE,IM (decimals preserved as strings)."
+    ),
+    power: int | None = typer.Option(None, "--power", help="Exponent p for Mandelbrot/Julia/Newton."),
+    newton_root: int | None = typer.Option(
+        None, "--newton-root", help="Newton basin root to color (-1 = all basins)."
+    ),
     zoom: str | None = typer.Option(None, "--zoom", help="Magnification factor (accepts 1e300)."),
     iterations: int | None = typer.Option(None, "--iterations", help="Maximum iterations."),
     reference_iters: int | None = typer.Option(
@@ -333,10 +363,20 @@ def render(
     stripe_frequency: float | None = typer.Option(
         None, "--stripe-frequency", help="Stripe-average frequency."
     ),
+    stripe_width: float | None = typer.Option(
+        None, "--stripe-width", help="Stripe-average log|z| term (0 = default)."
+    ),
     trap_shape: str | None = typer.Option(
         None, "--trap-shape", help="point|circle|cross|diagonal"
     ),
+    trap_size: float | None = typer.Option(None, "--trap-size", help="Orbit-trap size."),
     interior: str | None = typer.Option(None, "--interior", help="solid|average_z"),
+    interior_color: str | None = typer.Option(
+        None, "--interior-color", help="Interior sRGB color as R,G,B (0-255)."
+    ),
+    background_color: str | None = typer.Option(
+        None, "--background-color", help="Background sRGB color as R,G,B (0-255)."
+    ),
     output: str | None = typer.Option(None, "--output", help="Output file path."),
     format: str | None = typer.Option(None, "--format", help="png16|exr"),
     workers: int | None = typer.Option(None, "--workers", help="Worker processes (0 = all CPUs)."),
@@ -344,11 +384,42 @@ def render(
     progressive: bool | None = typer.Option(
         None, "--progressive/--no-progressive", help="Write coarse-to-fine previews."
     ),
-    seed: int | None = typer.Option(None, "--seed", help="Global seed."),
+    progressive_step: int | None = typer.Option(
+        None, "--progressive-step", help="Progressive tier count: starts at 1/2^N."
+    ),
+    seed: int | None = typer.Option(None, "--seed", help="Global AA jitter seed (used when aa-jitter-seed is 0)."),
+    aa_jitter_seed: int | None = typer.Option(
+        None, "--aa-jitter-seed", help="Explicit AA jitter seed (0 = use --seed)."
+    ),
+    auto_iterations: bool | None = typer.Option(
+        None,
+        "--auto-iterations/--no-auto-iterations",
+        help="Auto-raise iterations for deep zooms.",
+    ),
+    bailout: float | None = typer.Option(
+        None, "--bailout", help="Squared escape radius (0 = automatic)."
+    ),
+    exposure: float | None = typer.Option(
+        None, "--exposure", help="Linear-light multiplier before sRGB encode."
+    ),
+    gamma: float | None = typer.Option(
+        None, "--gamma", help="Power curve applied after exposure (1 = off)."
+    ),
+    de_octaves: float | None = typer.Option(
+        None, "--de-octaves", help="DE mode palette octaves (0 = auto)."
+    ),
+    metadata: list[str] | None = typer.Option(
+        None, "--metadata", help="PNG/EXR metadata KEY=VALUE (repeatable)."
+    ),
+    dump_config: bool = typer.Option(
+        False, "--dump-config", help="Print the effective config as TOML and exit."
+    ),
 ) -> None:
     """Render a fractal image from optional TOML config plus CLI overrides."""
     overrides: dict[tuple[str, str], Any] = {
         ("kernel", "formula"): formula,
+        ("kernel", "power"): power,
+        ("kernel", "newton_root"): newton_root,
         ("view", "zoom"): zoom,
         ("view", "iterations"): iterations,
         ("view", "max_reference_iterations"): reference_iters,
@@ -360,26 +431,66 @@ def render(
         ("color", "palette_shift"): palette_shift,
         ("color", "palette_density"): palette_density,
         ("color", "stripe_frequency"): stripe_frequency,
+        ("color", "stripe_width"): stripe_width,
         ("color", "trap_shape"): trap_shape,
+        ("color", "trap_size"): trap_size,
         ("color", "interior_mode"): interior,
         ("output", "path"): output,
         ("output", "format"): format,
         ("render", "workers"): workers,
         ("render", "tile_size"): tile,
         ("render", "progressive"): progressive,
+        ("render", "progressive_step"): progressive_step,
         ("render", "seed"): seed,
+        ("render", "aa_jitter_seed"): aa_jitter_seed,
+        ("view", "auto_iterations"): auto_iterations,
+        ("kernel", "bailout"): bailout,
+        ("color", "exposure"): exposure,
+        ("color", "gamma"): gamma,
+        ("color", "de_octaves"): de_octaves,
     }
+    if metadata:
+        meta: dict[str, str] = {}
+        for item in metadata:
+            key, sep, value = item.partition("=")
+            if not sep or not key.strip():
+                _err(f"metadata: expected KEY=VALUE, got {item!r}", 1)
+            meta[key.strip()] = value
+        overrides[("output", "metadata")] = meta
     if center is not None:
         parts = center.split(",")
         if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
             _err(f"center: expected 'RE,IM', got {center!r}", 1)
         overrides[("view", "center_re")] = parts[0].strip()
         overrides[("view", "center_im")] = parts[1].strip()
+    if julia_c is not None:
+        parts = julia_c.split(",")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
+        overrides[("kernel", "c_re")] = parts[0].strip()
+        overrides[("kernel", "c_im")] = parts[1].strip()
+    for label, raw, key in (
+        ("interior-color", interior_color, "interior_color"),
+        ("background-color", background_color, "background_color"),
+    ):
+        if raw is not None:
+            parts = raw.split(",")
+            try:
+                rgb = tuple(int(p.strip()) for p in parts)
+            except ValueError:
+                rgb = ()
+            if len(rgb) != 3 or any(not 0 <= c <= 255 for c in rgb):
+                _err(f"{label}: expected 'R,G,B' with ints 0-255, got {raw!r}", 1)
+            overrides[("color", key)] = list(rgb)
 
     try:
         req = build_request(params_toml, overrides)
     except ConfigError as e:
         _err(str(e), 1)
+
+    if dump_config:
+        typer.echo(_dump_config_toml(req))
+        raise typer.Exit(0)
 
     from .output import write
     from .render import render as render_fn, render_progressive
@@ -387,8 +498,11 @@ def render(
     try:
         if req.render.progressive:
             result = None
-            for result in render_progressive(req, req.output.path):
-                pass
+            for i, result in enumerate(render_progressive(req, req.output.path)):
+                typer.echo(
+                    f"tier {i}: {result.image.shape[1]}x{result.image.shape[0]}",
+                    err=True,
+                )
             assert result is not None
         else:
             result = render_fn(req)
@@ -407,6 +521,64 @@ def render(
         f"output: {out_path} | max iterations: {s['max_iterations']} | "
         f"glitched pixels: {s['glitched_pixels']}"
     )
+    if s["max_iterations"] == 0:
+        typer.echo(
+            f"warning: all pixels are interior at iterations={req.view.iterations}; "
+            f"try --iterations {2 * req.view.iterations}",
+            err=True,
+        )
+    if s["glitched_pixels"] > 0:
+        typer.echo(
+            f"warning: {s['glitched_pixels']} glitched pixel(s) were repaired by "
+            "perturbation seed orbits; consider raising --iterations or "
+            "--reference-iters",
+            err=True,
+        )
+    ref_iters = int(req.view.max_reference_iterations)
+    if ref_iters > 0 and ref_iters < req.view.iterations:
+        typer.echo(
+            f"warning: max_reference_iterations={ref_iters} is below "
+            f"iterations={req.view.iterations}; a short reference orbit can cause "
+            "perturbation glitches (and repair may fail) at deep zooms",
+            err=True,
+        )
+
+
+def _dump_config_toml(req: RenderRequest) -> str:
+    """Serialize the effective RenderRequest as TOML (``--dump-config``)."""
+    sections = {
+        "kernel": req.kernel,
+        "view": req.view,
+        "color": req.color,
+        "render": req.render,
+        "output": req.output,
+    }
+    lines = []
+    for name, section in sections.items():
+        lines.append(f"[{name}]")
+        # Dict fields become sub-tables ([output.metadata]); emit them after
+        # the section's scalar fields so the TOML stays valid.
+        subtables: list[tuple[str, dict]] = []
+        for f in dataclasses.fields(section):
+            v = getattr(section, f.name)
+            if isinstance(v, enum.Enum):
+                v_toml = repr(v.value)
+            elif isinstance(v, bool):
+                v_toml = "true" if v else "false"
+            elif isinstance(v, dict):
+                subtables.append((f.name, v))
+                continue
+            elif isinstance(v, (list, tuple)):
+                v_toml = "[" + ", ".join(str(int(c)) for c in v) + "]"
+            else:
+                v_toml = repr(v)
+            lines.append(f"{f.name} = {v_toml}")
+        lines.append("")
+        for sub_name, table in subtables:
+            lines.append(f"[{name}.{sub_name}]")
+            lines.extend(f"{k!r} = {val!r}" for k, val in table.items())
+            lines.append("")
+    return "\n".join(lines)
 
 
 @palettes_app.command("list")

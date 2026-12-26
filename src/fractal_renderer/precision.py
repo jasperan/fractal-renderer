@@ -13,12 +13,41 @@ mpmath.mp.dps = 50
 
 
 def to_mpf(v: str | float | int | mpmath.mpf) -> mpmath.mpf:
-    """Convert to mpf without losing precision (strings stay exact)."""
+    """Convert to mpf without losing precision (strings keep every digit).
+
+    Decimal strings are parsed at a working precision large enough for all of
+    their significant digits, independent of the global ``mp.dps``, so deep
+    zoom center literals (100+ digits) are never truncated on conversion.
+    """
     if isinstance(v, mpmath.mpf):
         return v
     if isinstance(v, str):
-        return mpmath.mpf(v)
+        s = v.strip()
+        digits = sum(1 for c in s if c.isdigit()) + 10
+        if digits > mpmath.mp.dps:
+            with mpmath.workdps(digits):
+                return mpmath.mpf(s)
+        return mpmath.mpf(s)
     return mpmath.mpf(v)
+
+
+def to_mpf_at(v: str | float | int | mpmath.mpf, dps: int) -> mpmath.mpf:
+    """Convert to mpf at an explicit working precision (parses strings at ``dps``)."""
+    if isinstance(v, mpmath.mpf):
+        return v
+    with mpmath.workdps(max(int(dps), 30)):
+        if isinstance(v, str):
+            return mpmath.mpf(v.strip())
+        return mpmath.mpf(v)
+
+
+def coordinate_precision(view: ViewConfig) -> int:
+    """Working decimal digits for a view: zoom depth and literal lengths."""
+    p = needed_precision(view.zoom)
+    for v in (view.center_re, view.center_im):
+        if isinstance(v, str):
+            p = max(p, sum(1 for c in v if c.isdigit()) + 5)
+    return p
 
 
 def needed_precision(zoom: str | float | mpmath.mpf) -> int:
@@ -47,21 +76,20 @@ def pixel_coords(
     subsamples sit on a regular ``aa`` grid inside each pixel (rotated-grid
     jitter lives in ``render.py``).
     """
-    center_re = to_mpf(view.center_re)
-    center_im = to_mpf(view.center_im)
     zoom = to_mpf(view.zoom)
-    half_h = mpmath.mpf(3) / (2 * zoom)
-    half_w = half_h * width / height
-
-    n = width * height * aa * aa
-    cr = np.empty(n, dtype=np.float64)
-    ci = np.empty(n, dtype=np.float64)
-
-    dx = 2 * half_w / (width * aa)
-    dy = 2 * half_h / (height * aa)
-
-    dps = max(mpmath.mp.dps, needed_precision(zoom))
+    dps = max(mpmath.mp.dps, coordinate_precision(view))
     with mpmath.workdps(dps):
+        center_re = mpmath.mpf(str(view.center_re)) if isinstance(view.center_re, str) else to_mpf(view.center_re)
+        center_im = mpmath.mpf(str(view.center_im)) if isinstance(view.center_im, str) else to_mpf(view.center_im)
+        half_h = mpmath.mpf(3) / (2 * zoom)
+        half_w = half_h * width / height
+
+        n = width * height * aa * aa
+        cr = np.empty(n, dtype=np.float64)
+        ci = np.empty(n, dtype=np.float64)
+
+        dx = 2 * half_w / (width * aa)
+        dy = 2 * half_h / (height * aa)
         # Precompute per-sample offsets once in mpf (exact at working precision).
         ox = [mpmath.mpf(k + 0.5) * dx - half_w for k in range(width * aa)]
         oy = [half_h - mpmath.mpf(k + 0.5) * dy for k in range(height * aa)]

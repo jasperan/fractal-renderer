@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -177,6 +179,74 @@ def test_aa_samples():
     assert np.all(np.abs(m1 - m2) < 0.05), (m1, m2)
     # And AA=2 changes at least some pixels (it is actually averaging 4 samples).
     assert not np.array_equal(r1.image, r2.image)
+
+
+def test_seed_changes_aa_jitter():
+    """--seed re-rolls the AA jitter (P0-5); aa_jitter_seed=0 falls back to seed."""
+    from fractal_renderer.render import effective_seed
+
+    assert effective_seed(RenderConfig(seed=7, aa_jitter_seed=0)) == 7
+    assert effective_seed(RenderConfig(seed=7, aa_jitter_seed=3)) == 3
+    assert effective_seed(RenderConfig(seed=0, aa_jitter_seed=0)) == 0
+
+    base = _tiny(width=32, height=24, aa_samples=2, tile_size=16)
+    r0 = render(replace(base, render=replace(base.render, seed=0)))
+    r7 = render(replace(base, render=replace(base.render, seed=7)))
+    assert not np.array_equal(r0.image, r7.image), "seed must change AA=2 output"
+    assert r0.stats_summary["max_iterations"] > 0
+    # Same seed is deterministic.
+    r0b = render(replace(base, render=replace(base.render, seed=0)))
+    assert np.array_equal(r0.image, r0b.image)
+
+
+def test_auto_iterations_deep_zoom():
+    """Deep views auto-raise iterations; shallow views keep them (P0-9)."""
+    from fractal_renderer.render import effective_iterations
+
+    deep = RenderRequest(view=ViewConfig(zoom="1e20", iterations=1000))
+    assert effective_iterations(deep) == 10000
+    shallow = RenderRequest(view=ViewConfig(zoom="1e5", iterations=1000))
+    assert effective_iterations(shallow) == 1000
+    noauto = RenderRequest(
+        view=ViewConfig(zoom="1e20", iterations=1000, auto_iterations=False)
+    )
+    assert effective_iterations(noauto) == 1000
+
+    # At zoom 1e20 with default iterations the render is non-blank (auto-
+    # iterations raises the budget to 10000, enough to escape this boundary
+    # point's neighborhood).
+    req = RenderRequest(
+        view=ViewConfig(
+            center_re="-0.743643887037158170256622233152065988617713273",
+            center_im="0.131825904205313220630844921933197942864879337",
+            zoom="1e20",
+            iterations=1000,
+        ),
+        render=RenderConfig(width=8, height=6, aa_samples=1, tile_size=8, workers=1),
+    )
+    result = render(req)
+    assert result.stats_summary["effective_iterations"] == 10000
+    assert result.stats_summary["max_iterations"] > 0, "deep zoom rendered blank"
+
+
+def test_progressive_tier_aspect_ratio():
+    """Tier dims preserve aspect and clamp small sizes (P0-6)."""
+    from fractal_renderer.render import _tier_dims
+
+    for step in (1, 2, 4):
+        seen = []
+        for t in range(step, -1, -1):
+            seen.append(_tier_dims(33, 21, 1.0 / 2**t))
+        assert seen[-1] == (33, 21)
+        # Monotonically non-decreasing in area (render_progressive dedups
+        # repeated clamp sizes; the raw helper may repeat them).
+        areas = [w * h for w, h in seen]
+        assert areas == sorted(areas), seen
+        for w, h in seen[:-1]:
+            aspect = w / h
+            assert abs(aspect - 33 / 21) <= 0.1, (step, w, h)
+            assert w >= 4 and h >= 4
+    assert _tier_dims(1920, 1080, 0.25) == (480, 270)
 
 
 def test_progressive_tiers(tmp_path):

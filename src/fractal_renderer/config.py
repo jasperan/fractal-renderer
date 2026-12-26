@@ -43,7 +43,11 @@ class KernelConfig:
     c_re: str | float = 0.355
     c_im: str | float = 0.355
     power: int = 2
-    newton_root: int = 0
+    # Newton only: basin root to report as escaped. -1 (default) colors every
+    # basin (each root gets its own palette region); >= 0 selects one root.
+    newton_root: int = -1
+    # Squared escape radius; 0 = automatic (4 default, 256 DE, 1e6 ship).
+    bailout: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -53,12 +57,15 @@ class ViewConfig:
     zoom: str | float = 1.0
     iterations: int = 1000
     max_reference_iterations: int = 0  # 0 => same as iterations
+    # When true, deep views raise the effective iteration budget automatically
+    # (floor of 500 iterations per decade of zoom beyond 1e6).
+    auto_iterations: bool = True
 
 
 @dataclass(frozen=True)
 class ColorConfig:
     mode: ColorMode = ColorMode.SMOOTH_ITERATION
-    palette: str = "ultra"
+    palette: str = "inferno"
     palette_shift: float = 0.0
     palette_density: float = 1.0
     stripe_frequency: float = 5.0
@@ -68,6 +75,9 @@ class ColorConfig:
     interior_mode: InteriorMode = InteriorMode.SOLID
     interior_color: tuple[int, int, int] = (0, 0, 0)
     background_color: tuple[int, int, int] = (0, 0, 0)
+    exposure: float = 1.0       # linear-light multiplier before sRGB encode
+    gamma: float = 1.0          # power curve applied after exposure (1 = off)
+    de_octaves: float = 4.0     # DE mode: palette cycles per 4 octaves; 0 = auto
 
 
 @dataclass(frozen=True)
@@ -77,9 +87,9 @@ class RenderConfig:
     aa_samples: int = 2
     aa_jitter_seed: int = 0
     tile_size: int = 256
-    workers: int = 0  # 0 => os.cpu_count()
+    workers: int = 0  # 0 => single process with numba prange; >1 => process pool
     progressive: bool = False
-    progressive_step: int = 4
+    progressive_step: int = 2
     seed: int = 0
 
 

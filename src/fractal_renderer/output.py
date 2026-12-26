@@ -9,6 +9,7 @@ to sRGB and quantizes to 16 bits per channel. Pillow handles 16-bit *RGB* PNG po
 
 from __future__ import annotations
 
+import math
 import os
 import struct
 import zlib
@@ -84,16 +85,63 @@ def _linear_to_srgb(image: np.ndarray) -> np.ndarray:
     return srgb
 
 
+_DITHER_M1 = np.uint64(0x9E3779B97F4A7C15)
+_DITHER_M2 = np.uint64(0xC2B2AE3D27D4EB4F)
+
+
+def _dither_offset(h: int, w: int) -> np.ndarray:
+    """Deterministic triangular (TPDF) 1-LSB dither in sRGB units, shape (H, W, 1).
+
+    A stateless hash of ``(y, x)`` produces two independent uniform samples in
+    ``[-0.5, 0.5]`` whose sum is triangular in ``[-1, 1]`` LSB.  Byte-identical
+    across runs and platforms; same spatial pattern on every channel.
+    """
+    y = np.arange(h, dtype=np.uint64)[:, None]
+    x = np.arange(w, dtype=np.uint64)[None, :]
+    with np.errstate(over="ignore"):
+        a = (x + np.uint64(1)) * _DITHER_M1
+        a = (a ^ y) * _DITHER_M2
+        a ^= a >> np.uint64(29)
+        b = (y + np.uint64(1)) * _DITHER_M2
+        b = (b ^ x) * _DITHER_M1
+        b ^= b >> np.uint64(29)
+        u1 = (a >> np.uint64(11)).astype(np.float64) * (1.0 / 9007199254740992.0)
+        u2 = (b >> np.uint64(11)).astype(np.float64) * (1.0 / 9007199254740992.0)
+    return ((u1 + u2) - 1.0)[:, :, None]  # [-1, 1] LSB
+
+
 def write_png16(
-    image: np.ndarray, path: str, metadata: dict[str, str] | None = None
+    image: np.ndarray,
+    path: str,
+    metadata: dict[str, str] | None = None,
+    *,
+    exposure: float = 1.0,
+    gamma: float = 1.0,
 ) -> None:
-    """Write a linear float32 RGB image in [0, 1] as a 16-bit sRGB PNG."""
+    """Write a linear float32 RGB image in [0, 1] as a 16-bit sRGB PNG.
+
+    Tone pipeline: ``linear *= exposure`` -> clamp to ``[0, 1]`` -> optional
+    gamma curve ``linear ** (1 / gamma)`` (gamma > 1 brightens midtones,
+    gamma == 1.0 is off) -> sRGB encode -> 1-LSB deterministic TPDF dither ->
+    round to uint16.  ``exposure`` and ``gamma`` must be finite and positive.
+    """
+    exp = float(exposure)
+    gam = float(gamma)
+    if not (math.isfinite(exp) and exp > 0.0):
+        raise ValueError(f"exposure must be finite and > 0, got {exposure!r}")
+    if not (math.isfinite(gam) and gam > 0.0):
+        raise ValueError(f"gamma must be finite and > 0, got {gamma!r}")
     img = np.asarray(image, dtype=np.float32)
     if img.ndim != 3 or img.shape[2] != 3:
         raise ValueError(f"expected (H, W, 3) image, got shape {img.shape}")
-    lin = np.clip(img.astype(np.float64), 0.0, 1.0)
+    lin = img.astype(np.float64) * exp
+    np.clip(lin, 0.0, 1.0, out=lin)
+    if gam != 1.0:
+        np.power(lin, 1.0 / gam, out=lin)
     srgb = np.clip(_linear_to_srgb(lin), 0.0, 1.0)
-    quant = np.rint(srgb * 65535.0).astype(np.uint16)
+    h, w = srgb.shape[:2]
+    dithered = srgb * 65535.0 + _dither_offset(h, w)
+    quant = np.clip(np.rint(dithered), 0.0, 65535.0).astype(np.uint16)
     data = encode_png16(quant, metadata)
     _makedirs(path)
     with open(path, "wb") as f:
@@ -146,7 +194,13 @@ def write(req: RenderRequest, result: "RenderResult") -> str:
     metadata = dict(req.output.metadata)
     fmt = OutputFormat(req.output.format)
     if fmt is OutputFormat.PNG16:
-        write_png16(result.image, path, metadata)
+        write_png16(
+            result.image,
+            path,
+            metadata,
+            exposure=req.color.exposure,
+            gamma=req.color.gamma,
+        )
     elif fmt is OutputFormat.EXR:
         write_exr(result.image, path, metadata)
     else:  # pragma: no cover - enum is closed

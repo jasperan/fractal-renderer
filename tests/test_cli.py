@@ -260,6 +260,140 @@ def test_render_failure_exit_code_2(tmp_path):
         assert "exr extra not installed" in res.output
 
 
+def test_new_flags_plumbed_to_request():
+    """New flags map onto the right config fields (P0-11 plumbing)."""
+    req = build_request(
+        None,
+        {
+            ("view", "auto_iterations"): False,
+            ("kernel", "bailout"): 16.0,
+            ("color", "exposure"): 2.5,
+            ("color", "gamma"): 0.8,
+            ("color", "de_octaves"): 6.0,
+            ("render", "progressive_step"): 3,
+            ("render", "aa_jitter_seed"): 11,
+            ("output", "metadata"): {"author": "me", "title": "x=y"},
+        },
+    )
+    assert req.view.auto_iterations is False
+    assert req.kernel.bailout == 16.0
+    assert req.color.exposure == 2.5
+    assert req.color.gamma == 0.8
+    assert req.color.de_octaves == 6.0
+    assert req.render.progressive_step == 3
+    assert req.render.aa_jitter_seed == 11
+    assert req.output.metadata == {"author": "me", "title": "x=y"}
+
+    # The same values through the CLI surface.
+    out = "unused.png"
+    res = runner.invoke(
+        app,
+        [
+            "render",
+            "--width", "12",
+            "--height", "8",
+            "--aa", "1",
+            "--iterations", "20",
+            "--tile", "12",
+            "--workers", "1",
+            "--output", out,
+            "--no-auto-iterations",
+            "--bailout", "16",
+            "--exposure", "2.5",
+            "--gamma", "0.8",
+            "--de-octaves", "6",
+            "--progressive-step", "3",
+            "--aa-jitter-seed", "11",
+            "--metadata", "author=me",
+            "--metadata", "title=x=y",
+            "--dump-config",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    import tomllib
+
+    dumped = tomllib.loads(res.output)
+    assert dumped["view"]["auto_iterations"] is False
+    assert dumped["kernel"]["bailout"] == 16.0
+    assert dumped["color"]["exposure"] == 2.5
+    assert dumped["color"]["gamma"] == 0.8
+    assert dumped["color"]["de_octaves"] == 6.0
+    assert dumped["render"]["progressive_step"] == 3
+    assert dumped["render"]["aa_jitter_seed"] == 11
+    assert dumped["output"]["metadata"] == {"author": "me", "title": "x=y"}
+
+
+def test_dump_config_no_render(tmp_path):
+    """--dump-config prints effective TOML, exits 0, writes no file."""
+    out = tmp_path / "should_not_exist.png"
+    res = runner.invoke(app, _tiny_flags(out, "--dump-config", "--zoom", "1e20", "--seed", "7"))
+    assert res.exit_code == 0, res.output
+    assert not out.exists(), "--dump-config must not render"
+    import tomllib
+
+    dumped = tomllib.loads(res.output)
+    assert dumped["view"]["zoom"] == "1e20"
+    assert dumped["render"]["seed"] == 7
+    assert dumped["render"]["width"] == 24
+    # Re-parsing the dump through build_request reproduces the request.
+    dump_path = tmp_path / "dump.toml"
+    dump_path.write_text(res.output)
+    from fractal_renderer.cli import _load_toml
+
+    reloaded = _load_toml(str(dump_path))
+    assert reloaded.view.zoom == "1e20"
+    assert reloaded.render.seed == 7
+    assert reloaded.kernel.formula.value == "mandelbrot"
+
+
+def test_validation_new_fields(tmp_path):
+    out = tmp_path / "x.png"
+    for flags, key in (
+        (["--exposure", "0"], "exposure"),
+        (["--exposure", "-1"], "exposure"),
+        (["--gamma", "0"], "gamma"),
+        (["--de-octaves", "-1"], "de_octaves"),
+        (["--bailout", "-1"], "bailout"),
+        (["--progressive-step", "0"], "progressive_step"),
+        (["--metadata", "novalue"], "metadata"),
+    ):
+        res = runner.invoke(app, _tiny_flags(out, *flags))
+        assert res.exit_code == 1, (flags, res.output)
+        assert key in res.output, (flags, res.output)
+
+    # Valid boundary values are accepted (dump-config so nothing renders).
+    res = runner.invoke(
+        app,
+        _tiny_flags(
+            out, "--exposure", "1", "--gamma", "1", "--bailout", "0",
+            "--de-octaves", "0", "--progressive-step", "1", "--dump-config",
+        ),
+    )
+    assert res.exit_code == 0, res.output
+
+
+def test_render_warnings(tmp_path):
+    """All-interior, glitch, and short-reference warnings go to stderr (P0-9/P0-10)."""
+    out = tmp_path / "w.png"
+    # All interior: iterations=1 deep inside the period-2 bulb (every pixel
+    # of the view stays interior); auto-iterations off so the budget stays 1.
+    res = runner.invoke(
+        app,
+        _tiny_flags(
+            out, "--iterations", "1", "--center", "-1,0", "--zoom", "1e6",
+            "--no-auto-iterations",
+        ),
+    )
+    assert res.exit_code == 0, res.output
+    assert "warning: all pixels are interior at iterations=1; try --iterations 2" in res.output
+
+    # Short reference orbit warning (no deep render needed: shallow zoom
+    # still triggers the advisory when reference-iters < iterations).
+    res = runner.invoke(app, _tiny_flags(out, "--reference-iters", "10", "--iterations", "40"))
+    assert res.exit_code == 0, res.output
+    assert "warning: max_reference_iterations=10 is below iterations=40" in res.output
+
+
 def test_palettes_list_and_show(tmp_path):
     res = runner.invoke(app, ["palettes", "list"])
     assert res.exit_code == 0, res.output
