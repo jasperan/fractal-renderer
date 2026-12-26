@@ -157,6 +157,24 @@ def _step_z_nb(zr, zi, cr_, ci_, p, formula):
 
 
 @numba.njit(cache=True, inline="always")
+def _confirm_cycle_nb(zr, zi, tr, ti, period, cr_, ci_, p, formula, eps):
+    """Advance (z) and (tr) by ``period`` steps; True if they stay within eps.
+
+    A near-parabolic exterior orbit can pass within _PERIOD_EPS of its earlier
+    self and then drift away again (e.g. period-998, escaping at n=6039).  One
+    full extra cycle of agreement rules those false positives out.
+    """
+    for _ in range(period):
+        zr, zi = _step_z_nb(zr, zi, cr_, ci_, p, formula)
+        tr, ti = _step_z_nb(tr, ti, cr_, ci_, p, formula)
+        dr = zr - tr
+        di = zi - ti
+        if dr * dr + di * di >= eps:
+            return 0
+    return 1
+
+
+@numba.njit(cache=True, inline="always")
 def _stripe_term_nb(zr, zi, freq, width):
     r = math.hypot(zr, zi)
     if r == 0.0 or not math.isfinite(r):
@@ -311,8 +329,11 @@ def _iterate_point(
         zim = nan
         st = nan
         tr = trap_min if has_trap else nan
-        if has_iavg and max_iter > 0:
-            iavg = sum_abs / (max_iter * 2.0)
+        # Newton's loop can break before max_iter (converged to another root
+        # or a pole), so divide by the actual number of orbit points summed.
+        steps = n if n > 0 else max_iter
+        if has_iavg and steps > 0:
+            iavg = sum_abs / (steps * 2.0)
         else:
             iavg = nan
         return -1, nan, zre, zim, st, tr, nan, iavg
@@ -353,6 +374,7 @@ def _iterate_point(
     if (
         formula == 0
         and power == 2
+        and bailout >= 4.0
         and not has_iavg
         and not has_trap
         and cr_ * cr_ + ci_ * ci_ < 4.0
@@ -412,7 +434,9 @@ def _iterate_point(
             else:
                 dr = zr - tort_r
                 di = zi - tort_i
-                if dr * dr + di * di < _PERIOD_EPS:
+                if dr * dr + di * di < _PERIOD_EPS and _confirm_cycle_nb(
+                    zr, zi, tort_r, tort_i, n - cycle_start, cr_, ci_, 2, 2, _PERIOD_EPS
+                ):
                     period = n - cycle_start
                     break
     else:
@@ -473,7 +497,9 @@ def _iterate_point(
             else:
                 dr = zr - tort_r
                 di = zi - tort_i
-                if dr * dr + di * di < _PERIOD_EPS:
+                if dr * dr + di * di < _PERIOD_EPS and _confirm_cycle_nb(
+                    zr, zi, tort_r, tort_i, n - cycle_start, cr_, ci_, p_eff, 0, _PERIOD_EPS
+                ):
                     period = n - cycle_start
                     break
 

@@ -64,10 +64,11 @@ def encode_png16(rgb16: np.ndarray, metadata: dict[str, str] | None = None) -> b
     # PNG samples are big-endian; view native uint16 as big-endian bytes.
     be = np.ascontiguousarray(arr.astype(">u2")).view(np.uint8).reshape(h, w * 6)
     # Sub filter: out[x] = in[x] - in[x - bpp] (mod 256), bpp = 6 bytes (RGB16).
+    # uint8 subtraction wraps modulo 256 natively — no int16 temporaries.
     raw = np.empty((h, 1 + w * 6), dtype=np.uint8)
     raw[:, 0] = 1  # filter type: Sub
     raw[:, 1 : 1 + 6] = be[:, :6]
-    raw[:, 7:] = (be[:, 6:].astype(np.int16) - be[:, :-6].astype(np.int16)) & 0xFF
+    raw[:, 7:] = be[:, 6:] - be[:, :-6]
     idat = zlib.compress(raw.tobytes(), _COMPRESS_LEVEL)
 
     parts = [_PNG_SIGNATURE, _chunk(b"IHDR", ihdr)]

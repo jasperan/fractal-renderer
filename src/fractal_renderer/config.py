@@ -67,7 +67,7 @@ class ColorConfig:
     mode: ColorMode = ColorMode.SMOOTH_ITERATION
     palette: str = "abyss"
     palette_shift: float = 0.0
-    palette_density: float = 0.3
+    palette_density: float = 0.5
     stripe_frequency: float = 5.0
     stripe_width: float = 0.0
     trap_shape: Literal["point", "circle", "cross", "diagonal"] = "circle"

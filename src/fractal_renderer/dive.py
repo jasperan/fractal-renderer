@@ -107,11 +107,19 @@ def _evaluate_probe(
 
 
 def _score(interior: float, edge: float, glitched: float) -> float:
-    """Structure score: rich detail balanced between interior and exterior."""
+    """Structure score: rich detail balanced between interior and exterior.
+
+    Deep views can be legitimately all-exterior (filaments over the escape
+    region, interior == 0), so a low interior fraction is accepted when the
+    edge energy is substantial; only a featureless frame is rejected.
+    """
     if glitched > 0.0:
         return -1.0
-    if interior < 0.03 or interior > 0.97:
+    if interior > 0.97:
         return -1.0
+    if interior < 0.03:
+        # All-exterior: accept only real structure (edge energy).
+        return edge * 0.6 if edge > 0.15 else -1.0
     balance = min(1.0, 4.0 * min(interior, 1.0 - interior))
     return edge * (0.35 + 0.65 * balance)
 
@@ -148,8 +156,21 @@ def find_dive_path(
         raise ValueError("zoom_start and zoom_end must be positive")
     if z1 < z0:
         z0, z1 = z1, z0
+    if not (factor > 1.0):
+        raise ValueError(f"factor must be > 1, got {factor}")
     digits = max(50, int(math.ceil(math.log10(max(float(z1), 1.0)))) + 20)
     aspect = probe_width / probe_height
+    # Cover the whole range: levels needed at this factor, with headroom for
+    # the final partial step.  (Was a fixed cap of 40, which silently stopped
+    # short for wide ranges with small factors.)
+    needed_levels = int(math.ceil(math.log(max(float(z1) / float(z0), 1.0)) / math.log(factor))) + 2
+    max_levels = max(max_levels, needed_levels)
+
+    def _probe_iters_for(zoom_val) -> int:
+        # At depth an orbit needs ~500 iterations per decade to resolve; a
+        # fixed 4000 budget turns cutoff artifacts into fake "structure".
+        dec = max(1, int(math.ceil(math.log10(max(float(zoom_val), 1.0)))))
+        return max(int(probe_iterations), 500 * dec)
 
     with mpmath.workdps(digits):
         cre = to_mpf(center_re)
@@ -165,7 +186,7 @@ def find_dive_path(
             mpmath.nstr(zoom, 20),
             probe_width,
             probe_height,
-            probe_iterations,
+            _probe_iters_for(zoom),
         )
         keyframes.append(
             DiveKeyframe(
@@ -194,7 +215,8 @@ def find_dive_path(
                     cim_s = mpmath.nstr(ncim, digits - 2)
                     zoom_s = mpmath.nstr(next_zoom, 20)
                     interior, edge, glitched = _evaluate_probe(
-                        kernel, cre_s, cim_s, zoom_s, probe_width, probe_height, probe_iterations
+                        kernel, cre_s, cim_s, zoom_s, probe_width, probe_height,
+                        _probe_iters_for(next_zoom),
                     )
                     s = _score(interior, edge, glitched)
                     if best is None or s > best[0]:

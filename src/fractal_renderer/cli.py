@@ -657,6 +657,9 @@ def animate(
     zoom_from: str | None = typer.Option(None, "--zoom-from", help="Starting zoom (default: view zoom)."),
     zoom_to: str | None = typer.Option(None, "--zoom-to", help="Ending zoom (default: zoom-from)."),
     center_to: str | None = typer.Option(None, "--center-to", help="Ending center RE,IM (default: fixed)."),
+    center_path_file: str | None = typer.Option(
+        None, "--center-path", help="Keyframe TOML from `dive --output` ([[keyframes]])."
+    ),
     dive_to: str | None = typer.Option(
         None,
         "--dive-to",
@@ -750,6 +753,20 @@ def animate(
             _err(f"center-to: expected 'RE,IM', got {center_to!r}", 1)
         center_to_pair = (parts[0].strip(), parts[1].strip())
     center_path = None
+    if center_path_file is not None:
+        if not os.path.isfile(center_path_file):
+            _err(f"center-path: file not found: {center_path_file}", 1)
+        try:
+            with open(center_path_file, "rb") as f:
+                data = tomllib.load(f)
+            kfs = data.get("keyframes")
+            if not isinstance(kfs, list) or len(kfs) < 2:
+                raise ValueError("expected a [[keyframes]] array with >= 2 entries")
+            center_path = tuple(
+                (str(k["zoom"]), str(k["center_re"]), str(k["center_im"])) for k in kfs
+            )
+        except Exception as e:
+            _err(f"center-path: invalid keyframe file {center_path_file}: {e}", 1)
     if dive_to is not None:
         from .dive import find_dive_path
 
@@ -771,6 +788,8 @@ def animate(
             f"dive path: {len(center_path)} keyframes, zoom {start_zoom} -> {dive_to}",
             err=True,
         )
+    if center_path_file is not None and center_path is not None:
+        typer.echo(f"using {len(center_path)} keyframes from {center_path_file}", err=True)
     try:
         spec = AnimationSpec(
             duration=duration,
@@ -846,6 +865,10 @@ def random(
 
     if count < 1:
         _err(f"count: must be >= 1, got {count}", 1)
+    if width < 1 or height < 1:
+        _err(f"width/height must be >= 1, got {width}x{height}", 1)
+    if aa < 1:
+        _err(f"aa: must be >= 1, got {aa}", 1)
 
     def _progress(done: int, total: int) -> None:
         if done == total or done % max(1, total // 10) == 0:
@@ -877,14 +900,10 @@ def random(
             ),
         )
         suffix = f"{idx + 1:02d}" if multi else ""
-        out_path = output.replace("{i}", suffix) if "{i}" in output else (
-            output if not multi else output.replace(".png", f"-{suffix}.png")
-        )
+        out_path = _indexed_path(output, suffix, multi)
         req = dataclasses.replace(req, output=dataclasses.replace(req.output, path=out_path))
         if toml_out:
-            tpath = toml_out.replace("{i}", suffix) if "{i}" in toml_out else (
-                toml_out if not multi else toml_out.replace(".toml", f"-{suffix}.toml")
-            )
+            tpath = _indexed_path(toml_out, suffix, multi)
             parent = os.path.dirname(os.path.abspath(tpath))
             if parent:
                 os.makedirs(parent, exist_ok=True)
@@ -974,13 +993,13 @@ def dive(
         if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
             _err(f"center: expected 'RE,IM', got {center!r}", 1)
         center_re, center_im = parts[0].strip(), parts[1].strip()
+    kernel = KernelConfig(formula=Formula(formula), power=power)
+    if julia_c is not None:
+        parts = julia_c.split(",")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
+        kernel = dataclasses.replace(kernel, c_re=parts[0].strip(), c_im=parts[1].strip())
     try:
-        kernel = KernelConfig(formula=Formula(formula), power=power)
-        if julia_c is not None:
-            parts = julia_c.split(",")
-            if len(parts) != 2:
-                _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
-            kernel = dataclasses.replace(kernel, c_re=parts[0].strip(), c_im=parts[1].strip())
         keyframes = find_dive_path(
             center_re, center_im, zoom_from, zoom_to,
             kernel=kernel, factor=factor, probe_iterations=probe_iterations,
@@ -1006,6 +1025,16 @@ def dive(
             f"zoom={k.zoom} interior={k.interior_fraction:.2f} edge={k.edge:.2f} "
             f"center=({k.center_re}, {k.center_im})"
         )
+
+
+def _indexed_path(path: str, suffix: str, multi: bool) -> str:
+    """Resolve a {i} template or insert an index suffix before the extension."""
+    if "{i}" in path:
+        return path.replace("{i}", suffix)
+    if not multi:
+        return path
+    root, ext = os.path.splitext(path)
+    return f"{root}-{suffix}{ext}"
 
 
 def _zoom_target(zoom: str, factor: float = 100.0, cap: str = "1e12") -> str:

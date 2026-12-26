@@ -420,8 +420,9 @@ def _newton_dd_one(
             tr = trap_min if has_trap else nan
             return n, sm, st, tr, nan
     iavg = nan
-    if has_iavg and max_iter > 0:
-        iavg = sum_abs / (max_iter * 2.0)
+    steps = n if n > 0 else max_iter
+    if has_iavg and steps > 0:
+        iavg = sum_abs / (steps * 2.0)
     tr = trap_min if has_trap else nan
     st = 0.5 + 0.5 * (stripe_sum / stripe_count) if (has_stripe and stripe_count > 0) else (0.5 if has_stripe else nan)
     return -1, nan, st, tr, iavg

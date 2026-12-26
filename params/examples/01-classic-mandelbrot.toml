@@ -11,7 +11,7 @@ iterations = 1000
 [color]
 mode = "smooth_iteration"
 palette = "abyss"
-palette_density = 0.3
+palette_density = 0.5
 interior_mode = "average_z"
 interior_density = 1.0
 interior_shift = 0.2

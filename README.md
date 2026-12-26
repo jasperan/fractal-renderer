@@ -183,7 +183,7 @@ Config precedence: **defaults < TOML file < CLI flags**. TOML sections mirror th
 | `--seed N` | `0` | Global seed (falls back to `aa_jitter_seed`) |
 | `--coloring MODE` | `smooth_iteration` | `smooth_iteration`, `plain_iteration`, `stripe_average`, `orbit_trap`, `distance_estimation`, `interior` |
 | `--palette NAME` | `abyss` | Built-in name or inline spec |
-| `--palette-shift F` `--palette-density F` | `0` `0.3` | Palette offset (turns) and cycles per coloring unit |
+| `--palette-shift F` `--palette-density F` | `0` `0.5` | Palette offset (turns) and cycles per coloring unit |
 | `--stripe-frequency F` `--stripe-width F` | `5` `0` | Stripe-average controls |
 | `--trap-shape S` `--trap-size F` | `circle` `1` | `point`, `circle`, `cross`, `diagonal` |
 | `--interior MODE` | `average_z` | `solid`, `average_z` (shaded by mean orbit radius) |

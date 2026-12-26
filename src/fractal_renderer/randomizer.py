@@ -159,14 +159,37 @@ def sample_candidate(
             view_kwargs["zoom"] = f"{rng.choice([0.6, 1.0, 2.0, 5.0, 20.0, 80.0, 400.0]):g}"
             view_kwargs["iterations"] = rng.choice([300, 500, 800])
     elif formula is Formula.JULIA:
-        kernel_kwargs["power"] = rng.choice([2, 2, 2, 3])
-        # Sample c inside the Mandelbrot set so the Julia set is connected.
+        p = rng.choice([2, 2, 2, 3])
+        kernel_kwargs["power"] = p
+        # Sample c so the Julia set is connected: the orbit of 0 under z^p + c
+        # must stay bounded (for p=2 this is the Mandelbrot set; the cardioid
+        # shortcut is only valid for p=2).
         while True:
             cr = rng.uniform(-1.6, 0.6)
             ci = rng.uniform(-1.0, 1.0)
-            q = (cr - 0.25) ** 2 + ci * ci
-            if q * (q + (cr - 0.25)) < 0.25 * ci * ci or (cr + 1.0) ** 2 + ci * ci < 0.0625:
-                break
+            if p == 2:
+                q = (cr - 0.25) ** 2 + ci * ci
+                if q * (q + (cr - 0.25)) < 0.25 * ci * ci or (cr + 1.0) ** 2 + ci * ci < 0.0625:
+                    break
+            else:
+                zr = zi = 0.0
+                bounded = True
+                for _ in range(64):
+                    # z^p + c
+                    rr, ri = 1.0, 0.0
+                    br, bi = zr, zi
+                    e = p
+                    while e > 0:
+                        if e & 1:
+                            rr, ri = rr * br - ri * bi, rr * bi + ri * br
+                        br, bi = br * br - bi * bi, 2 * br * bi
+                        e >>= 1
+                    zr, zi = rr + cr, ri + ci
+                    if zr * zr + zi * zi > 4.0:
+                        bounded = False
+                        break
+                if bounded:
+                    break
         kernel_kwargs["c_re"] = f"{cr:.6f}"
         kernel_kwargs["c_im"] = f"{ci:.6f}"
         view_kwargs["center_re"] = f"{rng.uniform(-0.3, 0.3):.6f}"
