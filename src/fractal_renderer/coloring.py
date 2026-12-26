@@ -72,7 +72,11 @@ DE_OCTAVES = 4.0
 PLAIN_UNIT = 4.0
 # Stripe-average: stripe in [0,1] shifts the palette index by up to
 # ±STRIPE_AMPLITUDE smooth-iteration units (half a palette cycle at density 1).
+# The stripe weight ramps in over the first STRIPE_RAMP iterations: a 1-step
+# orbit has a 1-sample stripe window, which would otherwise jump at the escape
+# circle (a visible seam in low-zoom stripe renders).
 STRIPE_AMPLITUDE = 8.0
+STRIPE_RAMP = 8.0
 
 _MODE_CODES = {
     ColorMode.SMOOTH_ITERATION: 0,
@@ -370,8 +374,11 @@ class _ColorizerImpl:
             smooth = float(stats.iterations)
         # Classic stripe-average: the stripe value (in [0,1], 0.5 = neutral)
         # shifts the palette index by ±STRIPE_AMPLITUDE iteration units,
-        # producing fine filament bands that follow the orbit's argument.
-        idx = smooth + (2.0 * _clamp01(stripe) - 1.0) * STRIPE_AMPLITUDE
+        # producing fine filament bands that follow the orbit's argument.  The
+        # weight ramps in with orbit length so the 1-sample window of a
+        # 1-step escape does not leave a circular seam.
+        w = min(1.0, max(0.0, float(stats.iterations) / STRIPE_RAMP))
+        idx = smooth + (2.0 * _clamp01(stripe) - 1.0) * STRIPE_AMPLITUDE * w
         t = idx * cfg.palette_density / SMOOTH_UNIT + cfg.palette_shift
         return self._palette_at(t - math.floor(t))
 
@@ -410,6 +417,9 @@ def make_colorizer(cfg: ColorConfig) -> Colorizer:
 # ---------------------------------------------------------------------------
 # Vectorized (numba) colorization used by the render pipeline
 # ---------------------------------------------------------------------------
+
+
+STRIPE_RAMP_NB = float(STRIPE_RAMP)
 
 
 @numba.njit(cache=True, inline="always")
@@ -589,7 +599,10 @@ def _color_one_nb(
         sm = smooth[i]
         if sm != sm or not math.isfinite(sm):
             sm = float(it[i])
-        idx = sm + (2.0 * _clamp01_nb(s) - 1.0) * STRIPE_AMPLITUDE
+        w = it[i] / STRIPE_RAMP_NB if it[i] < STRIPE_RAMP_NB else 1.0
+        if w < 0.0:
+            w = 0.0
+        idx = sm + (2.0 * _clamp01_nb(s) - 1.0) * STRIPE_AMPLITUDE * w
         t = idx * density * (1.0 / SMOOTH_UNIT) + shift
         r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
     elif mode == 3:  # ORBIT_TRAP
