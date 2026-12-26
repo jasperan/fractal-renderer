@@ -1,18 +1,22 @@
-# Perturbation deep zoom: magnification 10^12 at a seahorse-valley boundary
-# point. Runs on the perturbation engine with a high-precision reference orbit.
+# Perturbation deep zoom: magnification 10^12 at a boundary point found by the
+# automated dive search. 40k iterations resolves the boundary cleanly.
 [kernel]
 formula = "mandelbrot"
 
 [view]
-center_re = "-0.743643887037158170256622233152065988617713273"
-center_im = "0.131825904205313220630844921933197942864879337"
+center_re = "-0.7436438157491581702566248713380319712"
+center_im = "0.13182590866481322063084475689854533233"
 zoom = "1e12"
-iterations = 6000
+iterations = 40000
+auto_iterations = false
 
 [color]
 mode = "smooth_iteration"
-palette = "inferno"
-palette_density = 0.15
+palette = "abyss"
+palette_density = 0.06
+interior_mode = "average_z"
+interior_density = 1.0
+interior_shift = 0.2
 
 [render]
 width = 1920

@@ -81,8 +81,8 @@ class ColorConfig:
     # Interior (average_z) palette mapping: t = interior_avg * interior_density
     # + interior_shift.  Independent of palette_density so the shaded set can
     # use a different slice of the palette than the exterior.
-    interior_density: float = 0.5
-    interior_shift: float = 0.1
+    interior_density: float = 1.0
+    interior_shift: float = 0.2
 
 
 @dataclass(frozen=True)

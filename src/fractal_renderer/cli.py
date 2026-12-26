@@ -953,6 +953,61 @@ def random(
             )
 
 
+@app.command()
+def dive(
+    zoom_from: str = typer.Option(..., "--zoom-from", help="Starting zoom."),
+    zoom_to: str = typer.Option(..., "--zoom-to", help="Ending zoom."),
+    center: str | None = typer.Option(None, "--center", help="Start center RE,IM."),
+    formula: str = typer.Option("mandelbrot", "--formula", help="Formula for the probes."),
+    power: int = typer.Option(2, "--power", help="Exponent p."),
+    julia_c: str | None = typer.Option(None, "--julia-c", help="Julia constant RE,IM."),
+    factor: float = typer.Option(10.0, "--factor", help="Zoom factor per dive step."),
+    probe_iterations: int = typer.Option(4000, "--probe-iters", help="Probe iteration budget."),
+    output: str | None = typer.Option(None, "--output", "-o", help="Write keyframes as TOML."),
+) -> None:
+    """Find a boundary-drifting keyframe path from zoom-from to zoom-to."""
+    from .dive import find_dive_path
+
+    center_re, center_im = "0", "0"
+    if center is not None:
+        parts = center.split(",")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            _err(f"center: expected 'RE,IM', got {center!r}", 1)
+        center_re, center_im = parts[0].strip(), parts[1].strip()
+    try:
+        kernel = KernelConfig(formula=Formula(formula), power=power)
+        if julia_c is not None:
+            parts = julia_c.split(",")
+            if len(parts) != 2:
+                _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
+            kernel = dataclasses.replace(kernel, c_re=parts[0].strip(), c_im=parts[1].strip())
+        keyframes = find_dive_path(
+            center_re, center_im, zoom_from, zoom_to,
+            kernel=kernel, factor=factor, probe_iterations=probe_iterations,
+        )
+    except Exception as e:
+        _err(f"dive: {e}", 2)
+    if output:
+        parent = os.path.dirname(os.path.abspath(output))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        lines = ["# dive keyframes: zoom, center_re, center_im"]
+        for k in keyframes:
+            lines.append("[[keyframes]]")
+            lines.append(f"zoom = {k.zoom!r}")
+            lines.append(f"center_re = {k.center_re!r}")
+            lines.append(f"center_im = {k.center_im!r}")
+            lines.append("")
+        with open(output, "w") as f:
+            f.write("\n".join(lines))
+        typer.echo(f"wrote {len(keyframes)} keyframes to {output}")
+    for k in keyframes:
+        typer.echo(
+            f"zoom={k.zoom} interior={k.interior_fraction:.2f} edge={k.edge:.2f} "
+            f"center=({k.center_re}, {k.center_im})"
+        )
+
+
 def _zoom_target(zoom: str, factor: float = 100.0, cap: str = "1e12") -> str:
     """Ending zoom for a random clip: ``zoom * factor``, capped at ``cap``."""
     from .precision import to_mpf as _to_mpf

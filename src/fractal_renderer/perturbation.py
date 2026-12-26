@@ -338,7 +338,7 @@ def _newton_dd_one(
     zi_h, zi_l = _dd_add(ci_h, ci_l, dci, 0.0)
     stripe_sum = 0.0
     stripe_count = 0
-    sum_re = 0.0
+    sum_abs = 0.0
     trap_min = math.inf
     converged = 0
     step = 1e300
@@ -395,7 +395,7 @@ def _newton_dd_one(
             if td < trap_min:
                 trap_min = td
         if has_iavg:
-            sum_re += zrf
+            sum_abs += math.hypot(zrf, zif)
         if step < 1e-24:
             converged = 1
             break
@@ -421,8 +421,7 @@ def _newton_dd_one(
             return n, sm, st, tr, nan
     iavg = nan
     if has_iavg and max_iter > 0:
-        mean = sum_re / max_iter
-        iavg = mean - math.floor(mean)
+        iavg = sum_abs / (max_iter * 2.0)
     tr = trap_min if has_trap else nan
     st = 0.5 + 0.5 * (stripe_sum / stripe_count) if (has_stripe and stripe_count > 0) else (0.5 if has_stripe else nan)
     return -1, nan, st, tr, iavg
@@ -534,7 +533,7 @@ def _delta_one(
     trap_min = math.inf
     stripe_sum = 0.0
     stripe_count = 0
-    sum_re = 0.0
+    sum_abs = 0.0
     stripe_ring = np.empty(_STRIPE_WINDOW, dtype=np.float64)
     stripe_pos = 0
     stripe_len = 0
@@ -582,7 +581,7 @@ def _delta_one(
                 if td < trap_min:
                     trap_min = td
             if has_iavg:
-                sum_re += full_r
+                sum_abs += math.hypot(full_r, full_i)
             r2 = full_r * full_r + full_i * full_i
             if r2 > bailout:
                 escaped = 1
@@ -687,7 +686,7 @@ def _delta_one(
             if td < trap_min:
                 trap_min = td
         if has_iavg:
-            sum_re += full_r
+            sum_abs += math.hypot(full_r, full_i)
         r2 = full_r * full_r + full_i * full_i
         if r2 > bailout:
             escaped = 1
@@ -704,7 +703,7 @@ def _delta_one(
     if glitch:
         return -2, nan, nan, nan, nan, nan, nan, nan
     if escaped:
-        sm = _smooth_nb(iters, full_r, full_i, bailout)
+        sm = _smooth_nb(iters, full_r, full_i, bailout, p if mode != 2 else 2)
         zre = full_r if has_zre else nan
         zim = full_i if has_zim else nan
         if has_stripe:
@@ -720,8 +719,7 @@ def _delta_one(
 
     # interior
     if has_iavg and iters > 0:
-        mean = sum_re / iters
-        iavg = mean - math.floor(mean)
+        iavg = sum_abs / (iters * 2.0)
     else:
         iavg = nan
     tr = trap_min if has_trap else nan
@@ -763,7 +761,7 @@ def _delta_fast_core(
         escaped = 0
         full_r = 0.0
         full_i = 0.0
-        sum_re = 0.0
+        sum_abs = 0.0
         while iters < max_iter:
             if ref_i >= n_ref or not valid[ref_i]:
                 glitch = 1
@@ -785,7 +783,7 @@ def _delta_fast_core(
                 glitch = 1
                 break
             if has_iavg:
-                sum_re += full_r
+                sum_abs += math.hypot(full_r, full_i)
             r2 = full_r * full_r + full_i * full_i
             if r2 > bailout:
                 escaped = 1
@@ -802,7 +800,7 @@ def _delta_fast_core(
                 iavg[i] = np.nan
         elif escaped:
             it[i] = iters
-            smooth[i] = _smooth_nb(iters, full_r, full_i, bailout)
+            smooth[i] = _smooth_nb(iters, full_r, full_i, bailout, 2)
             if has_iavg:
                 iavg[i] = np.nan
         else:
@@ -810,8 +808,7 @@ def _delta_fast_core(
             smooth[i] = np.nan
             if has_iavg:
                 if iters > 0:
-                    mean = sum_re / iters
-                    iavg[i] = mean - math.floor(mean)
+                    iavg[i] = sum_abs / (iters * 2.0)
                 else:
                     iavg[i] = np.nan
 

@@ -50,12 +50,11 @@ def _naive_interior_avg(cr, ci, max_iter, bailout):
         zr, zi = zr * zr - zi * zi + cr, 2 * zr * zi + ci
         if zr * zr + zi * zi > bailout:
             return -1, np.nan, np.nan
-        total += zr
         d = np.hypot(zr, zi)
+        total += d
         if d < tmin:
             tmin = d
-    mean = total / max_iter
-    return -1, mean - np.floor(mean), tmin
+    return -1, total / (max_iter * 2.0), tmin
 
 
 def test_periodicity_interior_avg_matches_full_iteration():
@@ -74,10 +73,8 @@ def test_periodicity_interior_avg_matches_full_iteration():
     for i in np.flatnonzero(interior)[:120]:
         n, ia, tr = _naive_interior_avg(cr[i], ci[i], max_iter, 256.0)
         assert n == -1
-        # circular difference (both in [0, 1))
-        d = abs(stats["interior_avg"][i] - ia)
-        d = min(d, 1.0 - d)
-        assert d < 1e-9, (i, stats["interior_avg"][i], ia)
+        # mean-radius field in [0, 1], no wrap discontinuity
+        assert abs(stats["interior_avg"][i] - ia) < 1e-9, (i, stats["interior_avg"][i], ia)
         assert stats["trap"][i] == pytest.approx(tr, abs=1e-12)
 
 

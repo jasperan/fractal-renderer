@@ -1,0 +1,24 @@
+# Deep zoom: seahorse valley at magnification 10^14 (perturbation engine,
+# 50-digit center). The dive search placed this window on the boundary.
+[kernel]
+formula = "mandelbrot"
+
+[view]
+center_re = "-0.7436438157499581702566248713084260238"
+center_im = "0.13182590866526322063084475688189198696"
+zoom = "1e14"
+iterations = 40000
+auto_iterations = false
+
+[color]
+mode = "smooth_iteration"
+palette = "abyss"
+palette_density = 0.06
+interior_mode = "average_z"
+interior_density = 1.0
+interior_shift = 0.2
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

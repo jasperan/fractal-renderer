@@ -186,29 +186,13 @@ def _path_requests(
             yield replace(req, view=v)
 
 
-_DITHER_CACHE: dict[tuple[int, int], np.ndarray] = {}
-
-
-def _dither_tile(height: int, width: int) -> np.ndarray:
-    """Deterministic 1-LSB triangular dither (cached per frame size)."""
-    key = (height, width)
-    tile = _DITHER_CACHE.get(key)
-    if tile is None:
-        rng = np.random.default_rng(0x5EED)
-        tile = (
-            rng.random((height, width, 3), dtype=np.float32)
-            + rng.random((height, width, 3), dtype=np.float32)
-            - 1.0
-        )
-        _DITHER_CACHE[key] = tile
-    return tile
-
-
 def _frame_to_u8(image: np.ndarray) -> np.ndarray:
-    """Linear float32 RGB -> 8-bit sRGB (H, W, 3) uint8 (dithered).
+    """Linear float32 RGB -> 8-bit sRGB (H, W, 3) uint8.
 
-    Float32 throughout with a cached dither tile: ~4x faster than a float64
-    conversion, which matters at 60 fps 1080p (36 frames/sec to encode).
+    Float32 throughout (~4x faster than a float64 conversion).  Deliberately
+    **no** per-pixel random dither: x264 cannot compress frame-to-frame noise,
+    so a 1-LSB dither turns smooth gradients into visible hatching and inflates
+    the bitrate ~10x.  The renderer's 16-bit PNG path keeps its TPDF dither.
     """
     lin = np.clip(np.asarray(image, dtype=np.float32), 0.0, 1.0)
     srgb = np.where(
@@ -216,9 +200,7 @@ def _frame_to_u8(image: np.ndarray) -> np.ndarray:
         np.float32(12.92) * lin,
         np.float32(1.055) * np.power(lin, np.float32(1.0 / 2.4)) - np.float32(0.055),
     )
-    h, w = srgb.shape[:2]
-    d = _dither_tile(h, w)
-    return np.clip(np.rint(srgb * np.float32(255.0) + d), 0.0, 255.0).astype(np.uint8)
+    return np.clip(np.rint(srgb * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
 
 
 def render_animation(

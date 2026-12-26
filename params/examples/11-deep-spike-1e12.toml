@@ -1,0 +1,23 @@
+# Deep zoom: the spike tip at magnification 10^12 (perturbation engine).
+[kernel]
+formula = "mandelbrot"
+
+[view]
+center_re = "-1.74995055643409350000065940512"
+center_im = "-0.00000494954549999999981683002"
+zoom = "1e12"
+iterations = 40000
+auto_iterations = false
+
+[color]
+mode = "smooth_iteration"
+palette = "abyss"
+palette_density = 0.06
+interior_mode = "average_z"
+interior_density = 1.0
+interior_shift = 0.2
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

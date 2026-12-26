@@ -1,4 +1,4 @@
-# The full Mandelbrot set — the classic "zoom 1" framing.
+# The full Mandelbrot set — the classic "zoom 1" framing, default look.
 [kernel]
 formula = "mandelbrot"
 
@@ -6,12 +6,15 @@ formula = "mandelbrot"
 center_re = "-0.5"
 center_im = "0.0"
 zoom = "1"
-iterations = 500
+iterations = 1000
 
 [color]
 mode = "smooth_iteration"
-palette = "inferno"
-palette_density = 1.0
+palette = "abyss"
+palette_density = 0.3
+interior_mode = "average_z"
+interior_density = 1.0
+interior_shift = 0.2
 
 [render]
 width = 1920

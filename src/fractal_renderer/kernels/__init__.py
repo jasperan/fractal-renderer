@@ -67,11 +67,20 @@ _NEWTON_EPS = 1e-12
 
 
 @numba.njit(cache=True, inline="always")
-def _smooth_nb(n, zr, zi, bailout):
+def _smooth_nb(n, zr, zi, bailout, power):
+    """Continuous iteration count: n + 1 - log_p(log|z| / log(bailout)).
+
+    The base must be the map's degree ``p`` (not 2): one iteration multiplies
+    log|z| by ~p, so the invariant that stays continuous across iteration
+    bands is ``n - log_p(log|z|)``.  Using log 2 for p != 2 makes the count
+    jump by log(p)/log(2) per band, leaving a visible circular seam where the
+    orbit crosses the escape radius.
+    """
     r = math.hypot(zr, zi)
     if not math.isfinite(r) or r <= 1.0 or not math.isfinite(bailout) or bailout <= 1.0:
         return float("nan")
-    return n + 1.0 - math.log(math.log(r) / math.log(bailout)) / math.log(2.0)
+    p = power if power >= 2 else 2
+    return n + 1.0 - math.log(math.log(r) / math.log(bailout)) / math.log(p)
 
 
 @numba.njit(cache=True, inline="always")
@@ -203,7 +212,9 @@ def _iterate_point(
     """Iterate one point; return (iterations, smooth, zr, zi, stripe, trap, de, iavg)."""
     nan = float("nan")
     trap_min = math.inf
-    sum_re = 0.0
+    # Interior shading statistic: mean orbit radius |z| over the interior
+    # orbit, normalized by 2 into [0, 1] (smooth field, no wrap discontinuity).
+    sum_abs = 0.0
     stripe_ring = np.empty(_STRIPE_WINDOW, dtype=np.float64)
     stripe_pos = 0
     stripe_len = 0
@@ -256,7 +267,7 @@ def _iterate_point(
                 if td < trap_min:
                     trap_min = td
             if has_iavg:
-                sum_re += zr
+                sum_abs += math.hypot(zr, zi)
             if step < _NEWTON_EPS:
                 converged = 1
                 break
@@ -301,8 +312,7 @@ def _iterate_point(
         st = nan
         tr = trap_min if has_trap else nan
         if has_iavg and max_iter > 0:
-            mean = sum_re / max_iter
-            iavg = mean - math.floor(mean)
+            iavg = sum_abs / (max_iter * 2.0)
         else:
             iavg = nan
         return -1, nan, zre, zim, st, tr, nan, iavg
@@ -391,7 +401,7 @@ def _iterate_point(
                 if td < trap_min:
                     trap_min = td
             if has_iavg:
-                sum_re += zr
+                sum_abs += math.hypot(zr, zi)
             if r2 > bailout:
                 escaped = 1
                 break
@@ -452,7 +462,7 @@ def _iterate_point(
                 if td < trap_min:
                     trap_min = td
             if has_iavg:
-                sum_re += zr
+                sum_abs += math.hypot(zr, zi)
             if r2 > bailout:
                 escaped = 1
                 break
@@ -468,7 +478,7 @@ def _iterate_point(
                     break
 
     if escaped:
-        sm = _smooth_nb(n, zr, zi, bailout)
+        sm = _smooth_nb(n, zr, zi, bailout, p_eff)
         zre = zr if has_zre else nan
         zim = zi if has_zim else nan
         if has_stripe:
@@ -490,7 +500,7 @@ def _iterate_point(
         # max_iter, replay the cycle to get its exact sum and extrapolate the
         # remaining iterations analytically (identical to full iteration to
         # ~1e-12, since the detected cycle is accurate to ~1e-12).
-        total = sum_re
+        total = sum_abs
         if period > 0 and n < max_iter:
             czr = tort_r
             czi = tort_i
@@ -498,7 +508,7 @@ def _iterate_point(
             ct = math.inf
             for _ in range(period):
                 czr, czi = _step_z_nb(czr, czi, cr_, ci_, p_eff, formula)
-                cs += czr
+                cs += math.hypot(czr, czi)
                 if has_trap:
                     td = _trap_dist_nb(czr, czi, trap_size, trap_shape)
                     if td < ct:
@@ -511,7 +521,7 @@ def _iterate_point(
             ezi = tort_i
             for _ in range(extra):
                 ezr, ezi = _step_z_nb(ezr, ezi, cr_, ci_, p_eff, formula)
-                total += ezr
+                total += math.hypot(ezr, ezi)
                 if has_trap:
                     td = _trap_dist_nb(ezr, ezi, trap_size, trap_shape)
                     if td < ct:
@@ -519,8 +529,7 @@ def _iterate_point(
             if has_trap and ct < trap_min:
                 trap_min = ct
                 tr = trap_min
-        mean = total / max_iter
-        iavg = mean - math.floor(mean)
+        iavg = total / (max_iter * 2.0)
     else:
         iavg = nan
     return -1, nan, nan, nan, st, tr, nan, iavg

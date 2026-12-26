@@ -1,32 +1,41 @@
 # fractal-renderer
 
 A professional-grade, deeply customizable fractal renderer with **perturbation-based deep zoom**,
-six coloring modes, nineteen curated palettes, four formulas, 16-bit output, and a fully scriptable CLI.
+six coloring modes, nineteen curated palettes, four formulas, 16-bit output, **animation and dive-path
+videos**, a **random fractal explorer**, and a fully scriptable CLI.
 
 ```bash
 uv sync
-uv run fractal-renderer render --width 1920 --height 1080 --aa 2 \
-    --center -0.7436438870371587,0.131825904205313 --zoom 200 \
-    --palette inferno --output seahorse.png
+uv run fractal-renderer render --width 1920 --height 1080 --aa 2 --output mandelbrot.png
+
+# 10 s 1080p60 zoom animation along a boundary-drifting dive path
+uv run fractal-renderer animate --output dive.mp4 --duration 10 --fps 60 \
+    --center -0.743643887037158170256622233152065988617713273,0.131825904205313220630844921933197942864879337 \
+    --zoom 1e6 --dive-to 1e10 --palette abyss --palette-density 0.1
 ```
 
 ![Gallery](examples/gallery/contact-sheet.jpg)
 
 *All gallery images are rendered at 1920×1080 with 2×2 rotated-grid AA and 16-bit sRGB output from the
-TOML files in [`params/examples/`](params/examples).*
+TOML files in [`params/examples/`](params/examples). The first image is the default look (no flags).*
 
 | # | Image | What it shows |
 |---|-------|---------------|
-| 01 | [Classic Mandelbrot](examples/gallery/01-classic-mandelbrot.png) | Full set, `inferno` palette |
+| 01 | [Classic Mandelbrot](examples/gallery/01-classic-mandelbrot.png) | Default look: `abyss` palette, smooth interior shading |
 | 02 | [Seahorse valley](examples/gallery/02-seahorse-valley.png) | Zoom 200, main cardioid boundary |
-| 03 | [Deep zoom 10¹²](examples/gallery/03-deep-zoom-1e12.png) | Perturbation engine, zero glitches |
+| 03 | [Deep zoom 10¹²](examples/gallery/03-deep-zoom-1e12.png) | Dive-found boundary point, 40k iterations, zero glitches |
 | 04 | [Julia set](examples/gallery/04-julia-sunset.png) | `c = -0.8 + 0.156i`, `sunset` palette |
 | 05 | [Burning Ship](examples/gallery/05-burning-ship.png) | `z → (\|Re z\| + i\|Im z\|)² + c` |
 | 06 | [Newton cubic](examples/gallery/06-newton-cubic.png) | All three basins of `z³ − 1` |
 | 07 | [Distance estimation](examples/gallery/07-distance-estimation.png) | Log-scaled contour bands |
 | 08 | [Stripe average](examples/gallery/08-stripe-average.png) | Filaments from the orbit argument |
 | 09 | [Orbit trap](examples/gallery/09-orbit-trap.png) | Circle trap, filigree contours |
-| 10 | [Interior average-z](examples/gallery/10-interior-average.png) | Interior shaded by mean orbit value |
+| 10 | [Interior average-z](examples/gallery/10-interior-average.png) | Interior shaded by mean orbit radius |
+| 11 | [Deep spike 10¹²](examples/gallery/11-deep-spike-1e12.png) | Spike-tip filaments at 10¹², perturbation engine |
+| 12 | [Deep seahorse 10¹⁴](examples/gallery/12-deep-seahorse-1e14.png) | 50-digit center at 10¹⁴, perturbation engine |
+
+**10 animated clips** (1080p60, 10 s each, random fractal + zoom/dive motion) live outside the repo in
+`~/personal/videos/fractals/` (binaries are not committed).
 
 ---
 
@@ -57,6 +66,28 @@ parallel numba kernels (`prange`), optional multi-process pool (`--workers`), pr
 coarse-to-fine previews (`--progressive`), 16-bit sRGB PNG with optional dithering, optional linear
 EXR (`--format exr`, needs the `exr` extra).
 
+**Animation** — `fractal-renderer animate` renders a zoom/pan/dive clip frame by frame and pipes raw
+RGB straight into `ffmpeg` (libx264, yuv420p, `+faststart`); no PNG sequence hits disk. Frames are
+rendered through the full pipeline (AA, coloring, perturbation deep zoom). Zoom interpolates
+geometrically (constant perceptual rate), with linear / ease-in / ease-out / smoothstep easing. For
+deep-zoom clips with a fixed center the reference orbit is computed once and reused for every frame.
+
+**Dive paths** — `fractal-renderer dive` (also `animate --dive-to ZOOM`) searches along the boundary as
+zoom deepens: at each decade a small probe window is rendered, scored for structured detail
+(interior fraction + log-escape-time edge energy), and the best sub-window becomes the next keyframe.
+This keeps deep videos rich instead of dissolving into interior or empty exterior.
+
+**Random fractal explorer** — `fractal-renderer random` samples the full formula / coloring / palette
+space, renders tiny previews, and scores them for structure (multiscale edge energy, noise penalty),
+luminance balance, colour variety and contrast; a diversity pass drops near-duplicates and mixes
+formulas/palettes. Deterministic given `--seed`; `--frames` turns each winner into a zoom clip.
+
+**Performance** — Periodicity detection (Brent) in the iteration kernels with exact cycle-sum replay
+for interior statistics (2.4–4× faster iteration, ~35× on interior work), a cardioid/period-2-bulb
+shortcut, a fused numba colorize + AA-downsample kernel (bit-exact, ~5× faster colorize), vectorized
+tile coordinate generation, a specialized fast perturbation delta core (~1.5× on deep frames), a PNG
+Sub filter (about half the file size and faster to encode), and float32 animation frame conversion.
+
 **Ergonomics** — Full TOML config files, CLI flags for every field, `--dump-config` to print the
 effective request, auto-scaled iteration budgets at depth, warnings for all-interior frames and
 glitches, deterministic output (byte-identical for identical inputs).
@@ -77,7 +108,7 @@ Optional extras: `uv sync --extra exr` (OpenEXR output), `uv sync --extra cuda` 
 ## Quick start
 
 ```bash
-# Classic view, default palette (inferno), 1080p with 2x2 AA
+# Classic view, default look (abyss palette, shaded interior), 1080p with 2x2 AA
 uv run fractal-renderer render --output mandelbrot.png
 
 # Zoom into seahorse valley
@@ -87,7 +118,21 @@ uv run fractal-renderer render --center -0.7436438870371587,0.131825904205313 \
 # Deep zoom: 10^12 magnification, perturbation engine kicks in automatically
 uv run fractal-renderer render \
     --center -0.743643887037158170256622233152065988617713273,0.131825904205313220630844921933197942864879337 \
-    --zoom 1e12 --iterations 6000 --palette inferno --palette-density 0.15 --output deep.png
+    --zoom 1e12 --iterations 40000 --palette abyss --palette-density 0.06 --output deep.png
+
+# Animation: 10 s 1080p60 zoom along a boundary-drifting dive path
+uv run fractal-renderer animate --output dive.mp4 --duration 10 --fps 60 \
+    --center -0.743643887037158170256622233152065988617713273,0.131825904205313220630844921933197942864879337 \
+    --zoom 1e6 --dive-to 1e10 --palette abyss --palette-density 0.1
+
+# Find and render random fractals (scored previews, diversity-selected)
+uv run fractal-renderer random --count 5 --seed 42 --output "random-{i}.png" --toml "random-{i}.toml"
+# ...or turn each winner into a zoom clip
+uv run fractal-renderer random --count 3 --seed 42 --output "clip-{i}.png" --frames 10 --fps 60
+
+# Boundary dive keyframe search (prints / writes the keyframe path)
+uv run fractal-renderer dive --zoom-from 1e6 --zoom-to 1e10 \
+    --center -0.743643887037158170256622233152065988617713273,0.131825904205313220630844921933197942864879337
 
 # Julia set
 uv run fractal-renderer render --formula julia --julia-c -0.8,0.156 --palette sunset --output julia.png
@@ -137,11 +182,12 @@ Config precedence: **defaults < TOML file < CLI flags**. TOML sections mirror th
 | `--aa-jitter-seed N` | `0` | AA jitter seed |
 | `--seed N` | `0` | Global seed (falls back to `aa_jitter_seed`) |
 | `--coloring MODE` | `smooth_iteration` | `smooth_iteration`, `plain_iteration`, `stripe_average`, `orbit_trap`, `distance_estimation`, `interior` |
-| `--palette NAME` | `inferno` | Built-in name or inline spec |
-| `--palette-shift F` `--palette-density F` | `0` `1` | Palette offset (turns) and cycles per coloring unit |
+| `--palette NAME` | `abyss` | Built-in name or inline spec |
+| `--palette-shift F` `--palette-density F` | `0` `0.3` | Palette offset (turns) and cycles per coloring unit |
 | `--stripe-frequency F` `--stripe-width F` | `5` `0` | Stripe-average controls |
 | `--trap-shape S` `--trap-size F` | `circle` `1` | `point`, `circle`, `cross`, `diagonal` |
-| `--interior MODE` | `solid` | `solid`, `average_z` |
+| `--interior MODE` | `average_z` | `solid`, `average_z` (shaded by mean orbit radius) |
+| `--interior-density F` `--interior-shift F` | `1.0` `0.2` | Interior average_z palette cycles and offset |
 | `--interior-color R,G,B` `--background-color R,G,B` | `0,0,0` | sRGB 0–255 |
 | `--exposure F` `--gamma F` | `1` `1` | Tone mapping before sRGB encode |
 | `--de-octaves F` | `4` | Palette cycles per 4 octaves of distance estimate |
@@ -155,6 +201,51 @@ Config precedence: **defaults < TOML file < CLI flags**. TOML sections mirror th
 
 Other commands: `fractal-renderer palettes list`, `fractal-renderer palettes show NAME --output f.png`,
 `fractal-renderer version`.
+
+### `fractal-renderer animate [PARAMS_TOML]`
+
+Renders a zoom/pan/dive clip and encodes it with ffmpeg (libx264, yuv420p, `+faststart`).
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--output PATH` | `animation.mp4` | Output video |
+| `--duration S` | `10` | Clip length in seconds |
+| `--fps N` | `60` | Frames per second |
+| `--zoom-from Z` `--zoom-to Z` | view zoom | Geometric (log) zoom endpoints |
+| `--center-to RE,IM` | fixed | Linear center pan endpoint |
+| `--dive-to Z` | — | Boundary-drifting dive target zoom (auto-searches centers) |
+| `--dive-factor F` | `10` | Zoom factor per dive step |
+| `--easing` | `ease_in_out` | `linear`, `ease_in`, `ease_out`, `ease_in_out` |
+| `--crf N` `--preset P` `--codec C` | `16` `medium` `libx264` | Encoder quality/speed |
+| `--keyframe-interval N` | `fps` | GOP length in frames |
+| `--max-iterations N` | view iters | Fixed iteration budget for every frame |
+| `--reuse-orbit / --no-reuse-orbit` | on | Share one reference orbit across fixed-center frames |
+
+All `render` view/color/kernel flags (`--center`, `--formula`, `--palette`, `--width`, `--aa`, …) are
+accepted too; `--dump-config` prints the base frame config.
+
+### `fractal-renderer random`
+
+Samples and scores random fractals, then renders the best distinct ones.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--count N` | `1` | How many winners to keep |
+| `--output PATH` | `random.png` | Output path (`{i}` = index, or `-01.png` suffix) |
+| `--seed N` | `0` | Deterministic seed |
+| `--candidates N` | `6×count` (min 48) | Preview pool size |
+| `--width/--height/--aa` | `1920/1080/2` | Final render size |
+| `--preview-width/--preview-height` | `160/90` | Scoring preview size |
+| `--deep-probability F` | `0.35` | Chance a Mandelbrot pick is a deep anchor |
+| `--min-distance F` | `0.22` | Fingerprint distance for diversity |
+| `--toml PATH` | — | Write the winning request(s) as TOML |
+| `--frames S` `--fps N` | `0` `60` | If `S > 0`, render a dive zoom clip per pick |
+
+### `fractal-renderer dive`
+
+Prints (and optionally writes) the keyframe path `(zoom, center_re, center_im)` found by the boundary
+dive search: `--zoom-from Z --zoom-to Z [--center RE,IM] [--formula F] [--power P] [--factor F]
+[--probe-iters N] [--output keyframes.toml]`.
 
 ## Python API
 
@@ -178,7 +269,25 @@ print(result.stats_summary)  # {'max_iterations': ..., 'glitched_pixels': 0, 'se
 ```
 
 All config dataclasses are frozen (`dataclasses.replace` to derive variants). `render_progressive(req, path)`
-yields coarse-to-fine `RenderResult`s.
+yields coarse-to-fine `RenderResult`s. Animation:
+
+```python
+from fractal_renderer.animate import AnimationSpec, render_animation
+from fractal_renderer.dive import find_dive_path
+
+kfs = find_dive_path(req.view.center_re, req.view.center_im, "1e6", "1e10")
+spec = AnimationSpec(duration=10, fps=60,
+                     center_path=tuple((k.zoom, k.center_re, k.center_im) for k in kfs))
+summary = render_animation(req, spec, "dive.mp4")
+```
+
+Random exploration:
+
+```python
+from fractal_renderer.randomizer import find_candidates
+picks = find_candidates(5, seed=42, candidates=120)  # list[Candidate], best first
+req = picks[0].request
+```
 
 ## How the deep-zoom engine works
 
@@ -208,21 +317,25 @@ src/fractal_renderer/
     __init__.py    shared iteration core, stripe window, trap/DE/smooth helpers
     mandelbrot.py julia.py burning_ship.py newton.py
   perturbation.py  reference orbit, delta iteration, rebasing, glitch repair, double-double Newton
-  coloring.py      PixelStats, coloring modes, vectorized numba colorizer
+  coloring.py      PixelStats, coloring modes, vectorized + fused AA numba colorizers
   palettes.py      Palette value object, PCHIP interpolation, 19 built-ins, inline specs
   render.py        tiling, AA, engine choice, parallelism, progressive tiers
-  output.py        16-bit PNG encoder (hand-rolled, deterministic), optional EXR
+  output.py        16-bit PNG encoder (hand-rolled, Sub-filtered, deterministic), optional EXR
+  animate.py       zoom/pan/dive keyframes, ffmpeg pipe encode, orbit reuse
+  dive.py          boundary-drifting keyframe search
+  randomizer.py    random fractal sampling, interestingness scoring, diversity selection
   cli.py           typer CLI, TOML loading, precedence, validation, --dump-config
-tests/             75 tests (kernels, perturbation, coloring, palettes, pipeline, CLI, golden)
-params/examples/   10 gallery TOML files
-examples/gallery/  10 rendered 1080p gallery images + contact sheet
+tests/             103 tests (kernels, perturbation, coloring, palettes, pipeline, CLI, golden,
+                   animation, dive/random, acceleration parity)
+params/examples/   12 gallery TOML files
+examples/gallery/  12 rendered 1080p gallery images + contact sheet
 ```
 
 ## Development
 
 ```bash
 uv sync --all-extras --all-groups
-uv run pytest                # 75 tests, ~2 s
+uv run pytest                # 103 tests, ~3 s
 uv run pytest tests/test_perturbation.py -v
 ```
 
