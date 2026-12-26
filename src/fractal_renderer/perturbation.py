@@ -1,0 +1,924 @@
+"""Perturbation-based deep-zoom engine (plan §2.5).
+
+Coordinate convention (important — shared with ``render.py``)
+-------------------------------------------------------------
+``cr_vec``/``ci_vec`` passed to :func:`perturbation_grid` and
+:func:`compute_deltas` are **delta-c offsets from the view center**, in
+complex-plane units::
+
+    cr_vec[i] = float(pixel_re[i] - center_re_mpf)
+    ci_vec[i] = float(pixel_im[i] - center_im_mpf)
+
+where ``pixel_re``/``pixel_im`` are the exact high-precision pixel centers
+computed from ``ViewConfig`` (``half-height = 1.5 / zoom``).  The reference
+orbit is built from the full-precision view center
+``(to_mpf(view.center_re), to_mpf(view.center_im))``, so the actual pixel
+parameter is exactly ``center_mpf + delta``.  Absolute float64 coordinates
+cannot carry sub-pixel offsets for zoom beyond ~1e13 (they collapse to one
+value), which is why the perturbation entry point takes deltas while the
+direct float64 grid kernels take absolute coordinates.
+
+Algorithm
+---------
+* :func:`reference_orbit` iterates the reference point in ``mpmath`` at
+  zoom-aware precision (reallocating upward when the orbit grows too large
+  for the current precision budget) and dumps it to float64.
+* :func:`compute_deltas` runs a numba-compiled per-pixel delta iteration
+  ``z_{n+1} = 2 Z_n z_n + z_n^2 + dc`` with rebasing: when
+  ``|Z_n + z_n| < |z_n|`` the delta is replaced by the full value and the
+  reference index resets to 0 (the iteration count keeps running).  Points
+  whose rebase/continuation needs an orbit index that is out of range or
+  marked invalid are flagged glitched (``iterations == -2``).
+* :func:`glitch_repair` re-renders glitched pixels against a fresh reference
+  orbit placed at a glitched pixel's coordinate with a doubled iteration
+  budget.
+* :func:`perturbation_grid` orchestrates orbit -> deltas -> repair and
+  returns the same stats-dict convention as the direct grid kernels.
+
+Formulas: Mandelbrot (``z -> z^2 + c``, c is the pixel parameter) and Julia
+(``z -> z^2 + c0``, the pixel is ``z_0``, reference starts at the view center)
+use the delta recurrence directly with rebasing.  Burning Ship (piecewise
+anti-holomorphic: the shared sign pattern between a pixel orbit and the
+reference orbit is not preserved) and Newton (rational, finitely many roots)
+fall back to direct float64 iteration at ``center + delta``; that fallback is
+exact to the same ~1e13 zoom limit as the direct path and is documented here
+rather than silently claiming deep-zoom accuracy.  ``reference_orbit`` itself
+still computes a full mpmath Mandelbrot orbit for any formula.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import mpmath
+import numba
+import numpy as np
+
+from .config import ColorConfig, Formula, KernelConfig, RenderRequest
+from .kernels import (
+    _F_BURNING_SHIP,
+    _F_JULIA,
+    _F_MANDELBROT,
+    _F_NEWTON,
+    _de_nb,
+    _iterate_point,
+    _smooth_nb,
+    _stripe_term_nb,
+    _trap_code,
+    _trap_dist_nb,
+    bailout_for,
+)
+from .precision import needed_precision, to_mpf
+
+__all__ = [
+    "ReferenceOrbit",
+    "reference_orbit",
+    "compute_deltas",
+    "glitch_repair",
+    "perturbation_grid",
+]
+
+# Stop the mpmath reference orbit once |Z| exceeds this.  Escaping reference
+# orbits blow up quadratically, so |Z| grows ~1e10 per iteration once it is
+# large; dumping those entries to float64 is meaningless for the deltas
+# (rebasing always happens near the set, at |Z| of order 1).  1e12 keeps the
+# dump exact (|Z|^2 < 1e24) and lets the core mark the tail invalid.
+_ORBIT_ABS_LIMIT = 1e12
+
+
+@dataclass(frozen=True)
+class ReferenceOrbit:
+    """Reference orbit dumped to float64 (index 0 = initial point)."""
+
+    zr: np.ndarray
+    zi: np.ndarray
+    final_n: int
+    valid: np.ndarray
+
+
+def _ctx_mpf(ctx, v):
+    """Convert any value (str, mpf from any context, number) into ``ctx``.
+
+    mpf values from other MPContexts are not instances of the global
+    ``mpmath.mpf`` type, so transfer their exact binary tuple instead of
+    falling back to ``float`` (which would silently drop deep-zoom digits).
+    """
+    if isinstance(v, str):
+        return ctx.mpf(v)
+    if isinstance(v, mpmath.mpf):
+        return ctx.mpf(v)
+    tuple_ = getattr(v, "_mpf_", None)
+    if tuple_ is not None:
+        return ctx.make_mpf(tuple_)
+    return ctx.mpf(float(v))
+
+
+def _compute_orbit(
+    z0r,
+    z0i,
+    cr,
+    ci,
+    max_iter: int,
+    base_prec: int,
+    *,
+    abs_formula: bool = False,
+    min_abs_limit: float = _ORBIT_ABS_LIMIT,
+) -> ReferenceOrbit:
+    """Compute an mpmath orbit, bumping precision if |Z| outgrows the budget."""
+    max_iter = max(0, int(max_iter))
+    base = max(50, int(base_prec))
+    # Extra headroom so a bounded orbit does not trigger a second pass.
+    dps = base + 4
+    for _ in range(4):
+        ctx = mpmath.MPContext()
+        ctx.dps = dps
+        zr = _ctx_mpf(ctx, z0r)
+        zi = _ctx_mpf(ctx, z0i)
+        cr_ = _ctx_mpf(ctx, cr)
+        ci_ = _ctx_mpf(ctx, ci)
+        zero = ctx.mpf(0)
+        zrs = np.empty(max_iter + 1, dtype=np.float64)
+        zis = np.empty(max_iter + 1, dtype=np.float64)
+        zrs[0] = float(zr)
+        zis[0] = float(zi)
+        max_abs = float(abs(zr) + abs(zi))
+        n = 0
+        while n < max_iter:
+            if abs_formula:
+                u = abs(zr)
+                v = abs(zi)
+                zr, zi = u * u - v * v + cr_, 2 * u * v + ci_
+            else:
+                zr, zi = zr * zr - zi * zi + cr_, 2 * zr * zi + ci_
+            n += 1
+            zrs[n] = float(zr)
+            zis[n] = float(zi)
+            mag = float(abs(zr) + abs(zi))
+            if mag > max_abs:
+                max_abs = mag
+            if not math.isfinite(mag) or mag > min_abs_limit:
+                break
+        # Orbit roundoff (~10^-dps at step 0) is amplified by ~|Z|^2 by the
+        # time |Z| is large.  For the float64 dump to be faithful we need the
+        # absolute error < |Z| * 1e-16, i.e. dps > log10|Z| + 16 (+ margin).
+        if max_abs > 0.0 and math.isfinite(max_abs):
+            need = max(base, int(math.ceil(math.log10(max_abs + 1.0))) + 18)
+        else:
+            need = base
+        if need <= dps:
+            zrs = zrs[: n + 1].copy()
+            zis = zis[: n + 1].copy()
+            valid = np.ones(n + 1, dtype=np.bool_)
+            if max_abs > min_abs_limit:
+                # The break entry itself is past the trustworthy float64
+                # range; flag it so any pixel reaching it is repaired.
+                valid[n] = False
+            return ReferenceOrbit(zr=zrs, zi=zis, final_n=n, valid=valid)
+        dps = need
+    # Unreachable in practice; return the last computed orbit.
+    zrs = zrs[: n + 1].copy()
+    zis = zis[: n + 1].copy()
+    valid = np.ones(n + 1, dtype=np.bool_)
+    if max_abs > min_abs_limit:
+        valid[n] = False
+    return ReferenceOrbit(zr=zrs, zi=zis, final_n=n, valid=valid)
+
+
+def reference_orbit(
+    cr: "mpmath.mpf",
+    ci: "mpmath.mpf",
+    max_iter: int,
+    precision: int | None = None,
+) -> ReferenceOrbit:
+    """High-precision Mandelbrot reference orbit ``Z_0 = 0, Z_{n+1} = Z_n^2 + c``.
+
+    Working precision is ``max(50, precision or mp.dps)`` digits, bumped
+    upward if the orbit grows past the precision budget (roughly
+    ``zoom_digits + 2*log10(max|Z|) + margin``).  The orbit is dumped to
+    float64 and stops early when ``|Z| > 1e12`` (entries beyond that are
+    useless as float64 reference values; escaping tails are marked invalid
+    and any pixel reaching them is flagged glitched for repair).
+    """
+    base = precision if precision is not None else max(50, mpmath.mp.dps)
+    return _compute_orbit(0, 0, cr, ci, max_iter, int(base), abs_formula=False)
+
+
+def _julia_reference_orbit(
+    center_re, center_im, c_re: float, c_im: float, max_iter: int, precision: int
+) -> ReferenceOrbit:
+    """Reference orbit for Julia: starts at the view center, fixed ``c0``."""
+    return _compute_orbit(
+        center_re, center_im, c_re, c_im, max_iter, int(precision), abs_formula=False
+    )
+
+
+# ---------------------------------------------------------------------------
+# Numba delta iteration
+# ---------------------------------------------------------------------------
+
+
+@numba.njit(cache=True)
+def _delta_one(
+    mode,
+    zr_ref,
+    zi_ref,
+    valid,
+    dcr,
+    dci,
+    max_iter,
+    bailout,
+    has_stripe,
+    has_trap,
+    has_de,
+    has_iavg,
+    has_zre,
+    has_zim,
+    stripe_freq,
+    stripe_width,
+    trap_shape,
+    trap_size,
+    pixel_scale,
+    glitch_tol,
+    c_re,
+    c_im,
+    center_re,
+    center_im,
+    power,
+    newton_root,
+):
+    nan = float("nan")
+    n_ref = zr_ref.size
+
+    if mode == 2 or mode == 3:
+        # Burning Ship (|Re|, |Im| — not holomorphic) and Newton (rational,
+        # finitely many roots) have no usable single-reference delta
+        # expansion; iterate directly in float64 at center + delta (same
+        # precision limitation as the direct path, ~1e13 zoom; documented in
+        # the module docstring).
+        res = _iterate_point(
+            mode,
+            center_re + dcr,
+            center_im + dci,
+            max_iter,
+            bailout,
+            has_stripe,
+            has_trap,
+            has_de,
+            has_iavg,
+            has_zre,
+            has_zim,
+            stripe_freq,
+            stripe_width,
+            trap_shape,
+            trap_size,
+            pixel_scale,
+            0.0,
+            0.0,
+            power,
+            newton_root,
+        )
+        return res
+
+    if mode == 0:
+        zr = 0.0
+        zi = 0.0
+        dzr = 0.0
+        dzi = 0.0
+        dcr_eff = dcr
+        dci_eff = dci
+    else:  # Julia: initial delta is the pixel offset from the reference z0
+        zr = dcr
+        zi = dci
+        dzr = 1.0
+        dzi = 0.0
+        dcr_eff = 0.0
+        dci_eff = 0.0
+
+    ref_i = 0
+    iters = 0
+    trap_min = math.inf
+    stripe_sum = 0.0
+    stripe_count = 0
+    sum_re = 0.0
+
+    full_r = zr_ref[0] + zr
+    full_i = zi_ref[0] + zi
+    if has_trap:
+        trap_min = _trap_dist_nb(full_r, full_i, trap_size, trap_shape)
+
+    glitch = 0
+    escaped = 0
+    while iters < max_iter:
+        if ref_i >= n_ref or not valid[ref_i]:
+            glitch = 1
+            break
+        Zr = zr_ref[ref_i]
+        Zi = zi_ref[ref_i]
+
+        if has_de:
+            fr = Zr + zr
+            fi = Zi + zi
+            ndzr = 2.0 * (fr * dzr - fi * dzi)
+            ndzi = 2.0 * (fr * dzi + fi * dzr)
+            if mode == 0:
+                ndzr += 1.0
+            dzr = ndzr
+            dzi = ndzi
+        nzr = 2.0 * (Zr * zr - Zi * zi) + (zr * zr - zi * zi) + dcr_eff
+        nzi = 2.0 * (Zr * zi + Zi * zr) + 2.0 * zr * zi + dci_eff
+        zr = nzr
+        zi = nzi
+
+        ref_i += 1
+        iters += 1
+        if ref_i >= n_ref or not valid[ref_i]:
+            glitch = 1
+            break
+        full_r = zr_ref[ref_i] + zr
+        full_i = zi_ref[ref_i] + zi
+        if not (math.isfinite(full_r) and math.isfinite(full_i)):
+            glitch = 1
+            break
+        if has_stripe:
+            stripe_sum += _stripe_term_nb(full_r, full_i, stripe_freq, stripe_width)
+            stripe_count += 1
+        if has_trap:
+            td = _trap_dist_nb(full_r, full_i, trap_size, trap_shape)
+            if td < trap_min:
+                trap_min = td
+        if has_iavg:
+            sum_re += full_r
+        r2 = full_r * full_r + full_i * full_i
+        if r2 > bailout:
+            escaped = 1
+            break
+        zr2 = zr * zr + zi * zi
+        if ref_i != 0 and r2 < zr2 * (1.0 + glitch_tol):
+            # Rebase: restart the delta from reference index 0 at the full
+            # value (delta = full - Z_0; Z_0 is 0 for Mandelbrot/Burning Ship
+            # and the view center for Julia), keeping the iteration count.
+            zr = full_r - zr_ref[0]
+            zi = full_i - zi_ref[0]
+            ref_i = 0
+
+    if glitch:
+        return -2, nan, nan, nan, nan, nan, nan, nan
+    if escaped:
+        sm = _smooth_nb(iters, full_r, full_i, bailout)
+        zre = full_r if has_zre else nan
+        zim = full_i if has_zim else nan
+        if has_stripe:
+            st = 0.5 + 0.5 * (stripe_sum / stripe_count) if stripe_count > 0 else 0.5
+        else:
+            st = nan
+        tr = trap_min if has_trap else nan
+        if has_de:
+            de = _de_nb(full_r, full_i, dzr, dzi, pixel_scale)
+        else:
+            de = nan
+        return iters, sm, zre, zim, st, tr, de, nan
+
+    # interior
+    if has_iavg and iters > 0:
+        mean = sum_re / iters
+        iavg = mean - math.floor(mean)
+    else:
+        iavg = nan
+    tr = trap_min if has_trap else nan
+    return -1, nan, nan, nan, nan, tr, nan, iavg
+
+
+@numba.njit(parallel=True, cache=True)
+def _delta_core(
+    mode,
+    zr_ref,
+    zi_ref,
+    valid,
+    dc_r,
+    dc_i,
+    max_iter,
+    bailout,
+    it,
+    smooth,
+    stripe,
+    trap,
+    de,
+    iavg,
+    zre,
+    zim,
+    has_stripe,
+    has_trap,
+    has_de,
+    has_iavg,
+    has_zre,
+    has_zim,
+    stripe_freq,
+    stripe_width,
+    trap_shape,
+    trap_size,
+    pixel_scale,
+    glitch_tol,
+    c_re,
+    c_im,
+    center_re,
+    center_im,
+    power,
+    newton_root,
+):
+    n = dc_r.size
+    for i in numba.prange(n):
+        res = _delta_one(
+            mode,
+            zr_ref,
+            zi_ref,
+            valid,
+            dc_r[i],
+            dc_i[i],
+            max_iter,
+            bailout,
+            has_stripe,
+            has_trap,
+            has_de,
+            has_iavg,
+            has_zre,
+            has_zim,
+            stripe_freq,
+            stripe_width,
+            trap_shape,
+            trap_size,
+            pixel_scale,
+            glitch_tol,
+            c_re,
+            c_im,
+            center_re,
+            center_im,
+            power,
+            newton_root,
+        )
+        it[i] = res[0]
+        smooth[i] = res[1]
+        if has_zre:
+            zre[i] = res[2]
+        if has_zim:
+            zim[i] = res[3]
+        if has_stripe:
+            stripe[i] = res[4]
+        if has_trap:
+            trap[i] = res[5]
+        if has_de:
+            de[i] = res[6]
+        if has_iavg:
+            iavg[i] = res[7]
+
+
+# ---------------------------------------------------------------------------
+# Stats helpers
+# ---------------------------------------------------------------------------
+
+_FLOAT_KEYS = ("smooth", "stripe", "trap", "de", "interior_avg", "z_re", "z_im")
+
+
+def _make_stats(n: int, stats_needed: set[str]) -> dict[str, np.ndarray]:
+    stats: dict[str, np.ndarray] = {"iterations": np.zeros(n, dtype=np.int32)}
+    wanted = set(stats_needed) | {"smooth"}
+    for key in _FLOAT_KEYS:
+        if key in wanted:
+            stats[key] = np.full(n, np.nan, dtype=np.float64)
+    return stats
+
+
+def _call_delta_core(
+    mode: int,
+    orbit: ReferenceOrbit | None,
+    dc_r: np.ndarray,
+    dc_i: np.ndarray,
+    max_iter: int,
+    bailout: float,
+    stats_needed: set[str],
+    *,
+    stripe_freq: float,
+    stripe_width: float,
+    trap_shape,
+    trap_size: float,
+    pixel_scale: float,
+    glitch_tolerance: float,
+    c_re: float,
+    c_im: float,
+    center_re: float,
+    center_im: float,
+    power: int,
+    newton_root: int,
+    stats: dict[str, np.ndarray] | None = None,
+) -> dict[str, np.ndarray]:
+    dc_r = np.ascontiguousarray(dc_r, dtype=np.float64)
+    dc_i = np.ascontiguousarray(dc_i, dtype=np.float64)
+    n = dc_r.size
+    if stats is None:
+        stats = _make_stats(n, stats_needed)
+    else:
+        if "iterations" not in stats:
+            stats["iterations"] = np.zeros(n, dtype=np.int32)
+        if "smooth" not in stats:
+            stats["smooth"] = np.full(n, np.nan, dtype=np.float64)
+    if orbit is None:
+        zr_ref = np.zeros(0, dtype=np.float64)
+        zi_ref = np.zeros(0, dtype=np.float64)
+        valid = np.zeros(0, dtype=np.bool_)
+    else:
+        zr_ref = np.ascontiguousarray(orbit.zr, dtype=np.float64)
+        zi_ref = np.ascontiguousarray(orbit.zi, dtype=np.float64)
+        valid = np.ascontiguousarray(orbit.valid, dtype=np.bool_)
+
+    it = np.ascontiguousarray(stats["iterations"], dtype=np.int32)
+    stats["iterations"] = it
+    smooth = np.ascontiguousarray(stats["smooth"], dtype=np.float64)
+    stats["smooth"] = smooth
+
+    dummy = np.empty(0, dtype=np.float64)
+
+    def opt(key: str):
+        if key in stats:
+            arr = np.ascontiguousarray(stats[key], dtype=np.float64)
+            stats[key] = arr
+            return arr, 1
+        return dummy, 0
+
+    stripe, has_stripe = opt("stripe")
+    trap, has_trap = opt("trap")
+    de, has_de = opt("de")
+    iavg, has_iavg = opt("interior_avg")
+    zre, has_zre = opt("z_re")
+    zim, has_zim = opt("z_im")
+
+    _delta_core(
+        int(mode),
+        zr_ref,
+        zi_ref,
+        valid,
+        dc_r,
+        dc_i,
+        int(max_iter),
+        float(bailout),
+        it,
+        smooth,
+        stripe,
+        trap,
+        de,
+        iavg,
+        zre,
+        zim,
+        has_stripe,
+        has_trap,
+        has_de,
+        has_iavg,
+        has_zre,
+        has_zim,
+        float(stripe_freq),
+        float(stripe_width),
+        _trap_code(trap_shape),
+        float(trap_size),
+        float(pixel_scale),
+        float(glitch_tolerance),
+        float(c_re),
+        float(c_im),
+        float(center_re),
+        float(center_im),
+        int(power),
+        int(newton_root),
+    )
+    return stats
+
+
+def _formula_mode(formula: Formula) -> int:
+    formula = Formula(formula)
+    if formula is Formula.MANDELBROT:
+        return _F_MANDELBROT
+    if formula is Formula.JULIA:
+        return _F_JULIA
+    if formula is Formula.BURNING_SHIP:
+        return _F_BURNING_SHIP
+    return _F_NEWTON
+
+
+def compute_deltas(
+    orbit: ReferenceOrbit,
+    pixel_cr: np.ndarray,
+    pixel_ci: np.ndarray,
+    max_iter: int,
+    bailout: float,
+    stats_needed: set[str],
+    glitch_tolerance: float = 1e-3,
+    *,
+    stripe_freq: float = 5.0,
+    stripe_width: float = 0.0,
+    trap_shape="circle",
+    trap_size: float = 1.0,
+    pixel_scale: float = 0.0,
+    formula: Formula = Formula.MANDELBROT,
+    c_re: float = 0.0,
+    c_im: float = 0.0,
+    center_re: float = 0.0,
+    center_im: float = 0.0,
+    power: int = 2,
+    newton_root: int = 0,
+) -> dict[str, np.ndarray]:
+    """Numba delta iteration for all pixels against ``orbit``.
+
+    ``pixel_cr``/``pixel_ci`` are delta-c offsets from the reference center
+    (for Julia: pixel ``z_0`` offsets from the reference ``z_0``).  Returns
+    the stats dict convention of the grid kernels; glitched pixels have
+    ``iterations == -2`` and NaN float stats.
+    """
+    mode = _formula_mode(formula)
+    return _call_delta_core(
+        mode,
+        orbit,
+        pixel_cr,
+        pixel_ci,
+        int(max_iter),
+        float(bailout),
+        stats_needed,
+        stripe_freq=stripe_freq,
+        stripe_width=stripe_width,
+        trap_shape=trap_shape,
+        trap_size=trap_size,
+        pixel_scale=pixel_scale,
+        glitch_tolerance=glitch_tolerance,
+        c_re=c_re,
+        c_im=c_im,
+        center_re=center_re,
+        center_im=center_im,
+        power=power,
+        newton_root=newton_root,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Glitch repair
+# ---------------------------------------------------------------------------
+
+
+def _orbit_for_pixel(
+    formula: Formula,
+    kcfg: KernelConfig,
+    center_re,
+    center_im,
+    delta_r: float,
+    delta_i: float,
+    max_iter: int,
+    precision: int,
+) -> ReferenceOrbit:
+    """Build a reference orbit at ``center + delta`` for the given formula."""
+    formula = Formula(formula)
+    if formula is Formula.JULIA:
+        ctx = mpmath.MPContext()
+        ctx.dps = max(50, precision + 4)
+        z0r = _ctx_mpf(ctx, center_re) + ctx.mpf(delta_r)
+        z0i = _ctx_mpf(ctx, center_im) + ctx.mpf(delta_i)
+        return _compute_orbit(
+            z0r,
+            z0i,
+            float(kcfg.c_re),
+            float(kcfg.c_im),
+            max_iter,
+            precision,
+            abs_formula=False,
+        )
+    # Mandelbrot / Burning Ship: the parameter c is the pixel coordinate.
+    ctx = mpmath.MPContext()
+    ctx.dps = max(50, precision + 4)
+    cr = _ctx_mpf(ctx, center_re) + ctx.mpf(delta_r)
+    ci = _ctx_mpf(ctx, center_im) + ctx.mpf(delta_i)
+    return _compute_orbit(
+        0,
+        0,
+        cr,
+        ci,
+        max_iter,
+        precision,
+        abs_formula=(formula is Formula.BURNING_SHIP),
+    )
+
+
+def _pixel_scale_for(cfg: RenderRequest) -> float:
+    zoom = to_mpf(cfg.view.zoom)
+    height = max(1, int(cfg.render.height))
+    with mpmath.workdps(max(50, needed_precision(zoom) + 5)):
+        return float(mpmath.mpf(3) / (zoom * height))
+
+
+def glitch_repair(
+    cfg: RenderRequest,
+    orbit: ReferenceOrbit,
+    cr_vec: np.ndarray,
+    ci_vec: np.ndarray,
+    stats: dict[str, np.ndarray],
+    stats_needed: set[str],
+    *,
+    max_rounds: int = 8,
+    glitch_tolerance: float = 1e-3,
+    bailout: float | None = None,
+) -> dict[str, np.ndarray]:
+    """Repair glitched pixels (``iterations == -2``) with fresh references.
+
+    Each round picks one glitched pixel, builds a reference orbit at its
+    coordinate (``view.center + delta``) with the iteration budget doubled,
+    and re-runs the delta iteration for all currently glitched pixels relative
+    to that reference (their delta relative to the new reference is
+    ``old_delta - new_ref_delta``).  Pixels that resolve are written back into
+    ``stats``.  Rounds continue until no glitched pixels remain or
+    ``max_rounds`` is exhausted (unresolved pixels stay at ``-2``).
+    """
+    cr_vec = np.ascontiguousarray(cr_vec, dtype=np.float64)
+    ci_vec = np.ascontiguousarray(ci_vec, dtype=np.float64)
+    formula = Formula(cfg.kernel.formula)
+    if formula is Formula.NEWTON:
+        return stats  # Newton fallback has no glitches (no orbit)
+
+    view = cfg.view
+    kcfg = cfg.kernel
+    max_iter = int(view.iterations)
+    base_ref_iters = int(view.max_reference_iterations) or max_iter
+    zoom = to_mpf(view.zoom)
+    precision = needed_precision(zoom)
+    center_re = to_mpf(view.center_re)
+    center_im = to_mpf(view.center_im)
+    bail = float(bailout) if bailout is not None else bailout_for(kcfg, cfg.color)
+    pixel_scale = _pixel_scale_for(cfg)
+    c_re = float(kcfg.c_re)
+    c_im = float(kcfg.c_im)
+    mode = _formula_mode(formula)
+
+    attempted = np.zeros(cr_vec.size, dtype=np.bool_)
+    for round_i in range(max_rounds):
+        glitched = np.flatnonzero(stats["iterations"] == -2)
+        if glitched.size == 0:
+            break
+        new_max_iter = min(
+            base_ref_iters * (2 ** (round_i + 1)),
+            max_iter * 64 + base_ref_iters,
+        )
+        # Try each glitched pixel as a seed until one resolves something.
+        progress = False
+        for seed in glitched:
+            seed = int(seed)
+            if attempted[seed]:
+                continue
+            attempted[seed] = True
+            new_orbit = _orbit_for_pixel(
+                formula,
+                kcfg,
+                center_re,
+                center_im,
+                float(cr_vec[seed]),
+                float(ci_vec[seed]),
+                new_max_iter,
+                precision,
+            )
+            rel_r = cr_vec[glitched] - cr_vec[seed]
+            rel_i = ci_vec[glitched] - ci_vec[seed]
+            sub = _make_stats(glitched.size, stats_needed)
+            _call_delta_core(
+                mode,
+                new_orbit,
+                rel_r,
+                rel_i,
+                max_iter,
+                bail,
+                stats_needed,
+                stripe_freq=cfg.color.stripe_frequency,
+                stripe_width=cfg.color.stripe_width,
+                trap_shape=cfg.color.trap_shape,
+                trap_size=cfg.color.trap_size,
+                pixel_scale=pixel_scale,
+                glitch_tolerance=glitch_tolerance,
+                c_re=c_re,
+                c_im=c_im,
+                center_re=float(center_re),
+                center_im=float(center_im),
+                power=int(kcfg.power),
+                newton_root=int(kcfg.newton_root),
+                stats=sub,
+            )
+            resolved = sub["iterations"] != -2
+            if resolved.any():
+                idx = glitched[resolved]
+                for key in stats:
+                    stats[key][idx] = sub[key][resolved]
+                progress = True
+                break
+        if not progress:
+            break
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+
+def perturbation_orbit(cfg: RenderRequest) -> ReferenceOrbit | None:
+    """Build the shared reference orbit for ``cfg`` (None for fallback formulas).
+
+    Exposed so the render pipeline can compute the mpmath reference orbit once
+    per image and pass it to every tile via ``perturbation_grid(..., orbit=)``
+    instead of recomputing it per tile.
+    """
+    view = cfg.view
+    kcfg = cfg.kernel
+    formula = Formula(kcfg.formula)
+    zoom = to_mpf(view.zoom)
+    precision = needed_precision(zoom)
+    max_ref = int(view.max_reference_iterations) or int(view.iterations)
+    center_re = to_mpf(view.center_re)
+    center_im = to_mpf(view.center_im)
+    if formula is Formula.MANDELBROT:
+        return reference_orbit(center_re, center_im, max_ref, precision=precision)
+    if formula is Formula.JULIA:
+        return _julia_reference_orbit(
+            center_re, center_im, float(kcfg.c_re), float(kcfg.c_im), max_ref, precision
+        )
+    return None
+
+
+def perturbation_grid(
+    cfg: RenderRequest,
+    cr_vec: np.ndarray,
+    ci_vec: np.ndarray,
+    stats_needed: set[str],
+    orbit: ReferenceOrbit | None = None,
+) -> dict[str, np.ndarray]:
+    """Full perturbation orchestration: orbit -> deltas -> repair.
+
+    ``cr_vec``/``ci_vec`` are **delta-c offsets from the view center**
+    (``pixel - center`` in complex-plane units, computed in high precision
+    and cast to float64); see the module docstring.  The reference orbit is
+    built at ``(to_mpf(view.center_re), to_mpf(view.center_im))`` unless a
+    precomputed ``orbit`` (from :func:`perturbation_orbit`) is supplied.
+    """
+    cr_vec = np.ascontiguousarray(cr_vec, dtype=np.float64)
+    ci_vec = np.ascontiguousarray(ci_vec, dtype=np.float64)
+    n = cr_vec.size
+    stats = _make_stats(n, stats_needed)
+    if n == 0:
+        return stats
+
+    view = cfg.view
+    kcfg = cfg.kernel
+    formula = Formula(kcfg.formula)
+    zoom = to_mpf(view.zoom)
+    precision = needed_precision(zoom)
+    max_iter = int(view.iterations)
+    max_ref = int(view.max_reference_iterations) or max_iter
+    center_re = to_mpf(view.center_re)
+    center_im = to_mpf(view.center_im)
+    bail = bailout_for(kcfg, cfg.color)
+    pixel_scale = _pixel_scale_for(cfg)
+    c_re = float(kcfg.c_re)
+    c_im = float(kcfg.c_im)
+
+    if orbit is None:
+        if formula is Formula.MANDELBROT:
+            orbit = reference_orbit(center_re, center_im, max_ref, precision=precision)
+        elif formula is Formula.JULIA:
+            orbit = _julia_reference_orbit(
+                center_re, center_im, c_re, c_im, max_ref, precision
+            )
+        else:
+            orbit = None
+
+    stats = _call_delta_core(
+        _formula_mode(formula),
+        orbit,
+        cr_vec,
+        ci_vec,
+        max_iter,
+        bail,
+        stats_needed,
+        stripe_freq=cfg.color.stripe_frequency,
+        stripe_width=cfg.color.stripe_width,
+        trap_shape=cfg.color.trap_shape,
+        trap_size=cfg.color.trap_size,
+        pixel_scale=pixel_scale,
+        glitch_tolerance=1e-3,
+        c_re=c_re,
+        c_im=c_im,
+        center_re=float(center_re),
+        center_im=float(center_im),
+        power=int(kcfg.power),
+        newton_root=int(kcfg.newton_root),
+        stats=stats,
+    )
+
+    if orbit is not None and np.any(stats["iterations"] == -2):
+        stats = glitch_repair(
+            cfg,
+            orbit,
+            cr_vec,
+            ci_vec,
+            stats,
+            stats_needed,
+            bailout=bail,
+        )
+    return stats

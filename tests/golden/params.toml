@@ -1,0 +1,27 @@
+[kernel]
+formula = "mandelbrot"
+
+[view]
+center_re = "0.0"
+center_im = "0.0"
+zoom = "1"
+iterations = 256
+
+[color]
+mode = "smooth_iteration"
+palette = "ultra"
+palette_shift = 0.0
+palette_density = 1.0
+
+[render]
+width = 96
+height = 64
+aa_samples = 1
+aa_jitter_seed = 0
+tile_size = 32
+workers = 1
+seed = 0
+
+[output]
+path = "tests/golden/mandelbrot_ultra_96x64.png"
+format = "png16"

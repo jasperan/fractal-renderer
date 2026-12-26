@@ -1,0 +1,645 @@
+"""Iteration kernels: pure float64 protocol objects and numba grid kernels.
+
+Grid kernels take precomputed coordinate vectors and a ``stats`` mapping of
+preallocated arrays (plan §2.4).  ``cr``/``ci`` may be either
+
+* **paired** flat arrays of equal length (``N`` points, ``cr[i]`` paired with
+  ``ci[i]``) — the convention used by the render pipeline and by AA-expanded
+  grids; or
+* **Cartesian axes** (``cr`` of length ``W``, ``ci`` of length ``H``, sizes
+  differ) producing ``H*W`` points in row-major order (row slowest).
+
+The ``stats`` mapping always receives ``"iterations"`` (int32) and ``"smooth"``
+(float64) — missing entries are allocated and stored back in the mapping.
+Extra keys (``"stripe"``, ``"trap"``, ``"de"``, ``"interior_avg"``,
+``"z_re"``, ``"z_im"``) are filled only when present.
+
+All formulas share one compiled numba core (:func:`_grid_core`) so the four
+grid entry points do not each pay a separate compile.
+
+Conventions (matched to ``coloring.py``):
+
+* escape when ``|z|^2 > bailout`` (``bailout`` is the squared radius);
+* ``smooth = n + 1 - log2(log|z| / log(bailout))`` at the final escaped ``z``;
+* interior pixels: ``iterations == -1``, ``smooth == NaN``, final ``z`` NaN;
+* ``stripe``: ``0.5 + 0.5 * mean(sin(freq*arg(z) + width*log|z|))`` over the
+  escaped orbit points ``z_1 .. z_n`` (zeros counted as 0 contribution);
+* ``trap``: minimum orbit-trap distance over ``z_0 .. z_n``;
+* ``de``: ``|z| * log|z| / |dz| / pixel_scale`` with ``dz`` propagated along
+  the orbit (Newton uses its final Newton step length);
+* ``interior_avg``: fractional part of the mean real part of the interior
+  orbit, in ``[0, 1)``; NaN when not interior or not requested.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Protocol
+
+import numba
+import numpy as np
+
+from ..coloring import PixelStats
+from ..config import ColorConfig, ColorMode, Formula, KernelConfig
+
+__all__ = [
+    "Kernel",
+    "get_kernel",
+    "bailout_for",
+    "mandelbrot_grid",
+    "julia_grid",
+    "burning_ship_grid",
+    "newton_grid",
+]
+
+# formula codes shared by wrappers and the compiled core
+_F_MANDELBROT = 0
+_F_JULIA = 1
+_F_BURNING_SHIP = 2
+_F_NEWTON = 3
+
+_NEWTON_EPS = 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Shared numba helpers
+# ---------------------------------------------------------------------------
+
+
+@numba.njit(cache=True, inline="always")
+def _smooth_nb(n, zr, zi, bailout):
+    r = math.hypot(zr, zi)
+    if not math.isfinite(r) or r <= 1.0 or not math.isfinite(bailout) or bailout <= 1.0:
+        return float("nan")
+    return n + 1.0 - math.log(math.log(r) / math.log(bailout)) / math.log(2.0)
+
+
+@numba.njit(cache=True, inline="always")
+def _trap_dist_nb(zr, zi, size, shape):
+    # shape: 0 point, 1 circle, 2 cross, 3 diagonal (matches coloring.orbit_trap)
+    if shape == 0:
+        return math.hypot(zr, zi)
+    if shape == 1:
+        return abs(math.hypot(zr, zi) - size)
+    if shape == 2:
+        dx = max(abs(zr) - size, 0.0)
+        dy = max(abs(zi) - size, 0.0)
+        d_h = math.hypot(dx, zi)
+        d_v = math.hypot(zr, dy)
+        return min(d_h, d_v)
+    inv = 1.0 / math.sqrt(2.0)
+    u = (zr + zi) * inv
+    v = (zr - zi) * inv
+    extent = size * math.sqrt(2.0)
+    du = max(abs(u) - extent, 0.0)
+    dv = max(abs(v) - extent, 0.0)
+    d_u = math.hypot(du, v)
+    d_v = math.hypot(u, dv)
+    return min(d_u, d_v)
+
+
+@numba.njit(cache=True, inline="always")
+def _de_nb(zr, zi, dzr, dzi, pixel_scale):
+    r = math.hypot(zr, zi)
+    dz = math.hypot(dzr, dzi)
+    if dz == 0.0 or not math.isfinite(r) or not math.isfinite(dz):
+        return math.inf
+    if r <= 1.0:
+        return math.inf
+    if pixel_scale <= 0.0 or not math.isfinite(pixel_scale):
+        return math.inf
+    return r * math.log(r) / dz / pixel_scale
+
+
+@numba.njit(cache=True, inline="always")
+def _stripe_term_nb(zr, zi, freq, width):
+    r = math.hypot(zr, zi)
+    if r == 0.0 or not math.isfinite(r):
+        return 0.0
+    return math.sin(freq * math.atan2(zi, zr) + width * math.log(r))
+
+
+@numba.njit(cache=True)
+def _iterate_point(
+    formula,
+    x,
+    y,
+    max_iter,
+    bailout,
+    has_stripe,
+    has_trap,
+    has_de,
+    has_iavg,
+    has_zre,
+    has_zim,
+    stripe_freq,
+    stripe_width,
+    trap_shape,
+    trap_size,
+    pixel_scale,
+    c_re,
+    c_im,
+    power,
+    newton_root,
+):
+    """Iterate one point; return (iterations, smooth, zr, zi, stripe, trap, de, iavg)."""
+    nan = float("nan")
+    trap_min = math.inf
+    stripe_sum = 0.0
+    stripe_count = 0
+    sum_re = 0.0
+
+    # ---------------- Newton ----------------
+    if formula == 3:
+        p = power
+        if p < 1:
+            p = 1
+        zr = x
+        zi = y
+        if has_trap:
+            trap_min = _trap_dist_nb(zr, zi, trap_size, trap_shape)
+        converged = 0
+        step = math.inf
+        n = 0
+        while n < max_iter:
+            n += 1
+            # z^(p-1)
+            pr = 1.0
+            pi = 0.0
+            k = 0
+            while k < p - 1:
+                nr = pr * zr - pi * zi
+                ni = pr * zi + pi * zr
+                pr = nr
+                pi = ni
+                k += 1
+            # f = z^p - 1, d = p z^(p-1)
+            fr = pr * zr - pi * zi - 1.0
+            fi = pr * zi + pi * zr
+            dr = p * pr
+            di = p * pi
+            d2 = dr * dr + di * di
+            if d2 == 0.0:
+                break
+            qr = (fr * dr + fi * di) / d2
+            qi = (fi * dr - fr * di) / d2
+            step = math.hypot(qr, qi)
+            zr -= qr
+            zi -= qi
+            if has_stripe:
+                stripe_sum += _stripe_term_nb(zr, zi, stripe_freq, stripe_width)
+                stripe_count += 1
+            if has_trap:
+                td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
+                if td < trap_min:
+                    trap_min = td
+            if has_iavg:
+                sum_re += zr
+            if step < _NEWTON_EPS:
+                converged = 1
+                break
+        if converged:
+            ang = math.atan2(zi, zr)
+            k_root = int(math.floor(ang * p / (2.0 * math.pi) + 0.5))
+            k_root = (k_root % p + p) % p
+            target = (newton_root % p + p) % p
+            if k_root == target:
+                sm = n + (1.0 - step / _NEWTON_EPS)
+                zre = zr if has_zre else nan
+                zim = zi if has_zim else nan
+                if has_stripe:
+                    st = 0.5 + 0.5 * (stripe_sum / stripe_count) if stripe_count > 0 else 0.5
+                else:
+                    st = nan
+                tr = trap_min if has_trap else nan
+                if has_de:
+                    if pixel_scale > 0.0 and math.isfinite(pixel_scale):
+                        de = step / pixel_scale
+                    else:
+                        de = math.inf
+                else:
+                    de = nan
+                return n, sm, zre, zim, st, tr, de, nan
+        # interior (wrong basin, non-convergent, or pole)
+        zre = nan
+        zim = nan
+        st = nan
+        tr = trap_min if has_trap else nan
+        if has_iavg and max_iter > 0:
+            mean = sum_re / max_iter
+            iavg = mean - math.floor(mean)
+        else:
+            iavg = nan
+        return -1, nan, zre, zim, st, tr, nan, iavg
+
+    # ---------------- Mandelbrot / Julia / Burning Ship ----------------
+    if formula == 0:
+        cr_ = x
+        ci_ = y
+        zr = 0.0
+        zi = 0.0
+        dzr = 0.0
+        dzi = 0.0
+    elif formula == 1:
+        cr_ = c_re
+        ci_ = c_im
+        zr = x
+        zi = y
+        dzr = 1.0
+        dzi = 0.0
+    else:
+        cr_ = x
+        ci_ = y
+        zr = 0.0
+        zi = 0.0
+        dzr = 0.0
+        dzi = 0.0
+
+    if has_trap:
+        trap_min = _trap_dist_nb(zr, zi, trap_size, trap_shape)
+
+    escaped = 0
+    n = 0
+    if formula == 2:
+        # Burning Ship: z -> (|Re z| + i|Im z|)^2 + c
+        while n < max_iter:
+            n += 1
+            u = abs(zr)
+            v = abs(zi)
+            if has_de:
+                sx = 1.0 if zr >= 0.0 else -1.0
+                sy = 1.0 if zi >= 0.0 else -1.0
+                a = 2.0 * u * sx
+                b = -2.0 * v * sy
+                cj = 2.0 * v * sx
+                d = 2.0 * u * sy
+                ndzr = a * dzr + b * dzi + 1.0
+                ndzi = cj * dzr + d * dzi
+                dzr = ndzr
+                dzi = ndzi
+            zr = u * u - v * v + cr_
+            zi = 2.0 * u * v + ci_
+            r2 = zr * zr + zi * zi
+            if has_stripe:
+                stripe_sum += _stripe_term_nb(zr, zi, stripe_freq, stripe_width)
+                stripe_count += 1
+            if has_trap:
+                td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
+                if td < trap_min:
+                    trap_min = td
+            if has_iavg:
+                sum_re += zr
+            if r2 > bailout:
+                escaped = 1
+                break
+    else:
+        p = power
+        if p < 1:
+            p = 1
+        while n < max_iter:
+            n += 1
+            if p == 2:
+                wzr = zr * zr - zi * zi
+                wzi = 2.0 * zr * zi
+                if has_de:
+                    ndzr = 2.0 * (zr * dzr - zi * dzi) + 1.0
+                    ndzi = 2.0 * (zr * dzi + zi * dzr)
+                    dzr = ndzr
+                    dzi = ndzi
+            else:
+                # z^(p-1)
+                pr = 1.0
+                pi = 0.0
+                k = 0
+                while k < p - 1:
+                    nr = pr * zr - pi * zi
+                    ni = pr * zi + pi * zr
+                    pr = nr
+                    pi = ni
+                    k += 1
+                wzr = pr * zr - pi * zi
+                wzi = pr * zi + pi * zr
+                if has_de:
+                    dr = p * pr
+                    di = p * pi
+                    ndzr = dr * dzr - di * dzi + 1.0
+                    ndzi = dr * dzi + di * dzr
+                    dzr = ndzr
+                    dzi = ndzi
+            zr = wzr + cr_
+            zi = wzi + ci_
+            r2 = zr * zr + zi * zi
+            if has_stripe:
+                stripe_sum += _stripe_term_nb(zr, zi, stripe_freq, stripe_width)
+                stripe_count += 1
+            if has_trap:
+                td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
+                if td < trap_min:
+                    trap_min = td
+            if has_iavg:
+                sum_re += zr
+            if r2 > bailout:
+                escaped = 1
+                break
+
+    if escaped:
+        sm = _smooth_nb(n, zr, zi, bailout)
+        zre = zr if has_zre else nan
+        zim = zi if has_zim else nan
+        if has_stripe:
+            st = 0.5 + 0.5 * (stripe_sum / stripe_count) if stripe_count > 0 else 0.5
+        else:
+            st = nan
+        tr = trap_min if has_trap else nan
+        if has_de:
+            de = _de_nb(zr, zi, dzr, dzi, pixel_scale)
+        else:
+            de = nan
+        return n, sm, zre, zim, st, tr, de, nan
+
+    # interior
+    st = nan
+    tr = trap_min if has_trap else nan
+    if has_iavg and max_iter > 0:
+        mean = sum_re / max_iter
+        iavg = mean - math.floor(mean)
+    else:
+        iavg = nan
+    return -1, nan, nan, nan, st, tr, nan, iavg
+
+
+@numba.njit(parallel=True, cache=True)
+def _grid_core(
+    formula,
+    cr,
+    ci,
+    max_iter,
+    bailout,
+    it,
+    smooth,
+    stripe,
+    trap,
+    de,
+    iavg,
+    zre,
+    zim,
+    has_stripe,
+    has_trap,
+    has_de,
+    has_iavg,
+    has_zre,
+    has_zim,
+    stripe_freq,
+    stripe_width,
+    trap_shape,
+    trap_size,
+    pixel_scale,
+    c_re,
+    c_im,
+    power,
+    newton_root,
+    cart_w,
+    n,
+):
+    # One formula per compile: specialize the branch on the formula value via
+    # numba.literal_unroll so each grid entry compiles only its own loop.
+    for i in numba.prange(n):
+        if cart_w == 0:
+            x = cr[i]
+            y = ci[i]
+        else:
+            x = cr[i % cart_w]
+            y = ci[i // cart_w]
+        res = _iterate_point(
+            formula,
+            x,
+            y,
+            max_iter,
+            bailout,
+            has_stripe,
+            has_trap,
+            has_de,
+            has_iavg,
+            has_zre,
+            has_zim,
+            stripe_freq,
+            stripe_width,
+            trap_shape,
+            trap_size,
+            pixel_scale,
+            c_re,
+            c_im,
+            power,
+            newton_root,
+        )
+        it[i] = res[0]
+        smooth[i] = res[1]
+        if has_zre:
+            zre[i] = res[2]
+        if has_zim:
+            zim[i] = res[3]
+        if has_stripe:
+            stripe[i] = res[4]
+        if has_trap:
+            trap[i] = res[5]
+        if has_de:
+            de[i] = res[6]
+        if has_iavg:
+            iavg[i] = res[7]
+
+
+# ---------------------------------------------------------------------------
+# Python helpers and public API
+# ---------------------------------------------------------------------------
+
+
+def _trap_code(shape) -> int:
+    if isinstance(shape, (int, np.integer)):
+        code = int(shape)
+        if 0 <= code <= 3:
+            return code
+        raise ValueError(f"unknown trap shape code: {shape!r}")
+    mapping = {"point": 0, "circle": 1, "cross": 2, "diagonal": 3}
+    s = str(shape)
+    if s not in mapping:
+        raise ValueError(f"unknown trap shape: {shape!r}")
+    return mapping[s]
+
+
+def _prepare_stats(stats: dict, n: int):
+    """Extract/prepare arrays from ``stats`` for the compiled core."""
+    if "iterations" not in stats:
+        stats["iterations"] = np.zeros(n, dtype=np.int32)
+    it = np.asarray(stats["iterations"])
+    if it.dtype != np.int32 or not it.flags.c_contiguous:
+        it = np.ascontiguousarray(it, dtype=np.int32)
+        stats["iterations"] = it
+    if "smooth" not in stats:
+        stats["smooth"] = np.empty(n, dtype=np.float64)
+    smooth = np.asarray(stats["smooth"], dtype=np.float64)
+    if not smooth.flags.c_contiguous:
+        smooth = np.ascontiguousarray(smooth, dtype=np.float64)
+        stats["smooth"] = smooth
+
+    dummy = np.empty(0, dtype=np.float64)
+
+    def opt(key: str):
+        if key in stats:
+            arr = np.asarray(stats[key], dtype=np.float64)
+            if not arr.flags.c_contiguous:
+                arr = np.ascontiguousarray(arr, dtype=np.float64)
+                stats[key] = arr
+            return arr, 1
+        return dummy, 0
+
+    stripe, has_stripe = opt("stripe")
+    trap, has_trap = opt("trap")
+    de, has_de = opt("de")
+    iavg, has_iavg = opt("interior_avg")
+    zre, has_zre = opt("z_re")
+    zim, has_zim = opt("z_im")
+    return (
+        it,
+        smooth,
+        stripe,
+        trap,
+        de,
+        iavg,
+        zre,
+        zim,
+        has_stripe,
+        has_trap,
+        has_de,
+        has_iavg,
+        has_zre,
+        has_zim,
+    )
+
+
+def _run_grid(
+    formula_code: int,
+    cr,
+    ci,
+    max_iter: int,
+    bailout: float,
+    stats: dict,
+    *,
+    stripe_freq: float = 5.0,
+    stripe_width: float = 0.0,
+    trap_shape="circle",
+    trap_size: float = 1.0,
+    pixel_scale: float = 0.0,
+    c_re: float = 0.0,
+    c_im: float = 0.0,
+    power: int = 2,
+    newton_root: int = 0,
+) -> None:
+    """Shared entry point for the four grid kernels."""
+    cr_a = np.ascontiguousarray(cr, dtype=np.float64)
+    ci_a = np.ascontiguousarray(ci, dtype=np.float64)
+    if cr_a.size == ci_a.size:
+        cart_w = 0
+        n = cr_a.size
+    else:
+        cart_w = cr_a.size
+        n = cr_a.size * ci_a.size
+    (
+        it,
+        smooth,
+        stripe,
+        trap,
+        de,
+        iavg,
+        zre,
+        zim,
+        has_stripe,
+        has_trap,
+        has_de,
+        has_iavg,
+        has_zre,
+        has_zim,
+    ) = _prepare_stats(stats, n)
+    _grid_core(
+        formula_code,
+        cr_a,
+        ci_a,
+        int(max_iter),
+        float(bailout),
+        it,
+        smooth,
+        stripe,
+        trap,
+        de,
+        iavg,
+        zre,
+        zim,
+        has_stripe,
+        has_trap,
+        has_de,
+        has_iavg,
+        has_zre,
+        has_zim,
+        float(stripe_freq),
+        float(stripe_width),
+        _trap_code(trap_shape),
+        float(trap_size),
+        float(pixel_scale),
+        float(c_re),
+        float(c_im),
+        int(power),
+        int(newton_root),
+        cart_w,
+        n,
+    )
+
+
+class Kernel(Protocol):
+    name: str
+
+    def iterate(
+        self,
+        cr: float,
+        ci: float,
+        max_iter: int,
+        bailout: float,
+        stats_needed: set[str],
+    ) -> PixelStats: ...
+
+
+def get_kernel(cfg: KernelConfig) -> Kernel:
+    formula = Formula(cfg.formula)
+    if formula is Formula.MANDELBROT:
+        from .mandelbrot import MandelbrotKernel
+
+        return MandelbrotKernel(power=int(cfg.power))
+    if formula is Formula.JULIA:
+        from .julia import JuliaKernel
+
+        return JuliaKernel(
+            float(cfg.c_re), float(cfg.c_im), power=int(cfg.power)
+        )
+    if formula is Formula.BURNING_SHIP:
+        from .burning_ship import BurningShipKernel
+
+        return BurningShipKernel()
+    if formula is Formula.NEWTON:
+        from .newton import NewtonKernel
+
+        return NewtonKernel(int(cfg.power), int(cfg.newton_root))
+    raise ValueError(f"unknown formula: {cfg.formula!r}")
+
+
+def bailout_for(cfg: KernelConfig, mode_hint: ColorConfig | None) -> float:
+    """Squared escape radius: 4 default, 256 for DE, 1e6 for Burning Ship."""
+    if Formula(cfg.formula) is Formula.BURNING_SHIP:
+        return 1e6
+    if mode_hint is not None and ColorMode(mode_hint.mode) is ColorMode.DISTANCE_ESTIMATION:
+        return 256.0
+    return 4.0
+
+
+# Submodules import helpers from this package; keep these imports at the end.
+from .burning_ship import burning_ship_grid  # noqa: E402
+from .julia import julia_grid  # noqa: E402
+from .mandelbrot import mandelbrot_grid  # noqa: E402
+from .newton import newton_grid  # noqa: E402
