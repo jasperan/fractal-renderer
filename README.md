@@ -331,6 +331,34 @@ params/examples/   12 gallery TOML files
 examples/gallery/  12 rendered 1080p gallery images + contact sheet
 ```
 
+## Performance
+
+Measured on a 30-core x86-64 Linux box (numba `prange` uses all cores; single process):
+
+| Workload | Time |
+|----------|------|
+| 1920×1080, default look, AA 2×2 | ~1.0 s |
+| 1920×1080, default look, AA 1 | ~0.27 s |
+| 1920×1080, zoom 10¹², 6000 iters, AA 1 | ~2.4 s (perturbation engine) |
+| 1920×1080, zoom 10¹², 40 000 iters, AA 1 | ~10 s |
+| 1920×1080, zoom 10¹², 40 000 iters, AA 2 | ~82 s |
+| 1920×1080 @ 60 fps animation frame, Newton/Julia shallow | 0.1–0.3 s |
+| 1920×1080 @ 60 fps animation frame, Mandelbrot 10⁶, 2500 iters | ~1.2 s |
+
+Optimizations behind these numbers (all bit-exact vs the unoptimized paths except where noted):
+
+* **Periodicity detection** (Brent) with exact cycle-sum replay — 2.4–4× faster iteration, ~35× on
+  interior-dominated frames; a full-cycle confirmation prevents near-parabolic exterior orbits from
+  being misclassified as interior.
+* **Cardioid / period-2 bulb shortcut** for quadratic Mandelbrot when no orbit statistics are needed.
+* **Fused colorize + AA downsample** numba kernel — ~5× faster colorization, no full-size float64
+  intermediate.
+* **Vectorized tile coordinate generation** (mpmath origins, float64 expansion) — bit-identical tiling.
+* **Specialized perturbation delta core** for the common power-2 Mandelbrot case — ~1.5× faster deep
+  frames (bit-identical).
+* **PNG Sub filter** — about half the file size of unfiltered scanlines and faster to encode.
+* **Animation**: float32 frame conversion (~4× faster), frames piped directly to ffmpeg.
+
 ## Development
 
 ```bash
