@@ -1,0 +1,19 @@
+# Burning Ship fractal (z -> (|Re z| + i|Im z|)^2 + c).
+[kernel]
+formula = "burning_ship"
+
+[view]
+center_re = "-1.75"
+center_im = "-0.02"
+zoom = "1"
+iterations = 500
+
+[color]
+mode = "smooth_iteration"
+palette = "kali"
+palette_density = 0.6
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

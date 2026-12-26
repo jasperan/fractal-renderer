@@ -1,0 +1,19 @@
+# Seahorse valley — zoom 200 into the main cardioid boundary.
+[kernel]
+formula = "mandelbrot"
+
+[view]
+center_re = "-0.7436438870371587"
+center_im = "0.131825904205313"
+zoom = "200"
+iterations = 1000
+
+[color]
+mode = "smooth_iteration"
+palette = "inferno"
+palette_density = 0.6
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

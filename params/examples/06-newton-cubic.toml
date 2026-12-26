@@ -1,0 +1,21 @@
+# Newton fractal for z^3 - 1 = 0, all three basins colored.
+[kernel]
+formula = "newton"
+power = 3
+newton_root = -1
+
+[view]
+center_re = "0.0"
+center_im = "0.0"
+zoom = "1"
+iterations = 100
+
+[color]
+mode = "smooth_iteration"
+palette = "aurora"
+palette_density = 0.8
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

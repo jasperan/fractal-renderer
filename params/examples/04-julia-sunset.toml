@@ -1,0 +1,21 @@
+# Julia set for c = -0.8 + 0.156i, sunset palette.
+[kernel]
+formula = "julia"
+c_re = -0.8
+c_im = 0.156
+
+[view]
+center_re = "0.0"
+center_im = "0.0"
+zoom = "1"
+iterations = 500
+
+[color]
+mode = "smooth_iteration"
+palette = "sunset"
+palette_density = 1.0
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

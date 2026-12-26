@@ -1,0 +1,20 @@
+# Perturbation deep zoom: magnification 10^12 at a seahorse-valley boundary
+# point. Runs on the perturbation engine with a high-precision reference orbit.
+[kernel]
+formula = "mandelbrot"
+
+[view]
+center_re = "-0.743643887037158170256622233152065988617713273"
+center_im = "0.131825904205313220630844921933197942864879337"
+zoom = "1e12"
+iterations = 6000
+
+[color]
+mode = "smooth_iteration"
+palette = "inferno"
+palette_density = 0.15
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

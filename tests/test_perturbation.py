@@ -102,7 +102,7 @@ def test_perturbation_matches_direct():
         "iterations": np.zeros(w * h, dtype=np.int32),
         "smooth": np.zeros(w * h),
     }
-    mandelbrot_grid(cr, ci, 1000, 4.0, stats_d)
+    mandelbrot_grid(cr, ci, 1000, bailout_for(req.kernel, req.color), stats_d)
 
     it_p = stats_p["iterations"]
     it_d = stats_d["iterations"]

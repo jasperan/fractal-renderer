@@ -679,15 +679,14 @@ def bailout_for(cfg: KernelConfig, mode_hint: ColorConfig | None) -> float:
     """Squared escape radius.
 
     An explicit positive ``cfg.bailout`` wins; otherwise 1e6 for Burning Ship,
-    256 for distance-estimation coloring, 4 for everything else.
+    and 256 for everything else (a large escape radius avoids the circular
+    iteration-banding rings that a 4.0 radius leaves in smooth coloring).
     """
     if getattr(cfg, "bailout", 0.0) and float(cfg.bailout) > 0.0:
         return float(cfg.bailout)
     if Formula(cfg.formula) is Formula.BURNING_SHIP:
         return 1e6
-    if mode_hint is not None and ColorMode(mode_hint.mode) is ColorMode.DISTANCE_ESTIMATION:
-        return 256.0
-    return 4.0
+    return 256.0
 
 
 # Submodules import helpers from this package; keep these imports at the end.

@@ -1,1 +1,7 @@
-.venv/\n__pycache__/\n*.pyc\n.pytest_cache/\n.dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.dist/
+*.egg-info/
+.audit/

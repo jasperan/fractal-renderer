@@ -1,0 +1,21 @@
+# Orbit-trap coloring: concentric contours of distance to a circle trap.
+[kernel]
+formula = "mandelbrot"
+
+[view]
+center_re = "-0.7436438870371587"
+center_im = "0.131825904205313"
+zoom = "200"
+iterations = 800
+
+[color]
+mode = "orbit_trap"
+palette = "aurora"
+palette_density = 1.5
+trap_shape = "circle"
+trap_size = 0.05
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2

@@ -165,7 +165,8 @@ def test_burning_ship_animation():
 
 
 def test_bailout_policy():
-    assert bailout_for(KernelConfig(formula=Formula.MANDELBROT), None) == 4.0
+    # Default escape radius is 256 (avoids iteration banding rings).
+    assert bailout_for(KernelConfig(formula=Formula.MANDELBROT), None) == 256.0
     assert (
         bailout_for(
             KernelConfig(formula=Formula.MANDELBROT),
@@ -180,7 +181,16 @@ def test_bailout_policy():
         )
         == 1e6
     )
-    assert bailout_for(KernelConfig(formula=Formula.JULIA), None) == 4.0
+    assert bailout_for(KernelConfig(formula=Formula.JULIA), None) == 256.0
+    # Explicit override wins for every formula/mode.
+    assert bailout_for(KernelConfig(bailout=64.0), None) == 64.0
+    assert (
+        bailout_for(
+            KernelConfig(formula=Formula.BURNING_SHIP, bailout=16.0),
+            ColorConfig(mode=ColorMode.DISTANCE_ESTIMATION),
+        )
+        == 16.0
+    )
 
 
 # ---------------------------------------------------------------------------

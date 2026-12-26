@@ -1,0 +1,20 @@
+# Distance-estimation coloring: log-scaled contour bands of distance to the set.
+[kernel]
+formula = "mandelbrot"
+
+[view]
+center_re = "-0.7436438870371587"
+center_im = "0.131825904205313"
+zoom = "200"
+iterations = 800
+
+[color]
+mode = "distance_estimation"
+palette = "ocean"
+palette_density = 0.7
+de_octaves = 4.0
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 2
