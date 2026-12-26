@@ -204,7 +204,8 @@ Other commands: `fractal-renderer palettes list`, `fractal-renderer palettes sho
 
 ### `fractal-renderer animate [PARAMS_TOML]`
 
-Renders a zoom/pan/dive clip and encodes it with ffmpeg (libx264, yuv420p, `+faststart`).
+Renders a zoom/pan/dive clip and encodes it with ffmpeg (libx264, yuv420p, BT.709 matrix and
+tags, `+faststart`). yuv420p output requires even width/height.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -215,6 +216,7 @@ Renders a zoom/pan/dive clip and encodes it with ffmpeg (libx264, yuv420p, `+fas
 | `--center-to RE,IM` | fixed | Linear center pan endpoint |
 | `--dive-to Z` | — | Boundary-drifting dive target zoom (auto-searches centers) |
 | `--dive-factor F` | `10` | Zoom factor per dive step |
+| `--center-path FILE` | — | Keyframe TOML from `dive --output` (replays a boundary-drift path) |
 | `--easing` | `ease_in_out` | `linear`, `ease_in`, `ease_out`, `ease_in_out` |
 | `--crf N` `--preset P` `--codec C` | `16` `medium` `libx264` | Encoder quality/speed |
 | `--keyframe-interval N` | `fps` | GOP length in frames |
@@ -325,7 +327,7 @@ src/fractal_renderer/
   dive.py          boundary-drifting keyframe search
   randomizer.py    random fractal sampling, interestingness scoring, diversity selection
   cli.py           typer CLI, TOML loading, precedence, validation, --dump-config
-tests/             103 tests (kernels, perturbation, coloring, palettes, pipeline, CLI, golden,
+tests/             119 tests (kernels, perturbation, coloring, palettes, pipeline, CLI, golden,
                    animation, dive/random, acceleration parity)
 params/examples/   12 gallery TOML files
 examples/gallery/  12 rendered 1080p gallery images + contact sheet
@@ -363,7 +365,7 @@ Optimizations behind these numbers (all bit-exact vs the unoptimized paths excep
 
 ```bash
 uv sync --all-extras --all-groups
-uv run pytest                # 103 tests, ~3 s
+uv run pytest                # 119 tests, ~9 s
 uv run pytest tests/test_perturbation.py -v
 ```
 
