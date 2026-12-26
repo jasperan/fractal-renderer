@@ -198,7 +198,8 @@ def test_interior_average_z():
     rgb = c.map(s, cfg, 0.0, 0.0)
     assert all(0.0 <= v <= 1.0 for v in rgb)
     from fractal_renderer.palettes import get_palette, sample
-    assert rgb == pytest.approx(sample(get_palette(cfg.palette), 0.42), abs=1e-12)
+    t = 0.42 * cfg.interior_density + cfg.interior_shift
+    assert rgb == pytest.approx(sample(get_palette(cfg.palette), t - math.floor(t)), abs=1e-12)
     # NaN interior_avg falls back to solid interior_color
     s_nan = _stats(iterations=-1, smooth=float("nan"), interior_avg=float("nan"))
     rgb_fallback = c.map(s_nan, cfg, 0.0, 0.0)
@@ -206,17 +207,24 @@ def test_interior_average_z():
 
 
 def test_needed_stats():
-    assert needed_stats(ColorConfig(mode=ColorMode.SMOOTH_ITERATION)) == {"iterations", "smooth"}
-    assert needed_stats(ColorConfig(mode=ColorMode.PLAIN_ITERATION)) == {"iterations", "smooth"}
-    assert needed_stats(ColorConfig(mode=ColorMode.STRIPE_AVERAGE)) == {
+    solid = dict(interior_mode=InteriorMode.SOLID)
+    assert needed_stats(ColorConfig(mode=ColorMode.SMOOTH_ITERATION, **solid)) == {
+        "iterations", "smooth"
+    }
+    assert needed_stats(ColorConfig(mode=ColorMode.PLAIN_ITERATION, **solid)) == {
+        "iterations", "smooth"
+    }
+    assert needed_stats(ColorConfig(mode=ColorMode.STRIPE_AVERAGE, **solid)) == {
         "iterations", "smooth", "stripe"
     }
-    assert needed_stats(ColorConfig(mode=ColorMode.ORBIT_TRAP)) == {
+    assert needed_stats(ColorConfig(mode=ColorMode.ORBIT_TRAP, **solid)) == {
         "iterations", "smooth", "trap"
     }
-    assert needed_stats(ColorConfig(mode=ColorMode.DISTANCE_ESTIMATION)) == {
+    assert needed_stats(ColorConfig(mode=ColorMode.DISTANCE_ESTIMATION, **solid)) == {
         "iterations", "smooth", "de"
     }
+    # Default interior mode is average_z: every mode also needs interior_avg.
+    assert "interior_avg" in needed_stats(ColorConfig(mode=ColorMode.SMOOTH_ITERATION))
     assert needed_stats(
         ColorConfig(mode=ColorMode.INTERIOR, interior_mode=InteriorMode.SOLID)
     ) == {"iterations", "smooth"}

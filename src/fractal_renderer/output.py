@@ -30,7 +30,7 @@ class OutputError(RuntimeError):
 
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_COMPRESS_LEVEL = 6  # fixed for byte-deterministic output
+_COMPRESS_LEVEL = 3  # fixed for byte-deterministic output (fast, small with Sub)
 
 
 def _chunk(ctype: bytes, data: bytes) -> bytes:
@@ -48,7 +48,9 @@ def _text_chunk(keyword: str, value: str) -> bytes:
 def encode_png16(rgb16: np.ndarray, metadata: dict[str, str] | None = None) -> bytes:
     """Encode a (H, W, 3) uint16 sRGB array as a true 16-bit RGB PNG (bytes).
 
-    Deterministic: fixed filter type 0 per scanline, fixed compression level.
+    Deterministic: Sub filter (type 1, byte-wise left difference) on every
+    scanline with a fixed compression level.  Sub roughly halves the output
+    size on fractal gradients and compresses faster than unfiltered data.
     """
     arr = np.asarray(rgb16)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -60,9 +62,12 @@ def encode_png16(rgb16: np.ndarray, metadata: dict[str, str] | None = None) -> b
     ihdr = struct.pack(">IIBBBBB", w, h, 16, 2, 0, 0, 0)
 
     # PNG samples are big-endian; view native uint16 as big-endian bytes.
+    be = np.ascontiguousarray(arr.astype(">u2")).view(np.uint8).reshape(h, w * 6)
+    # Sub filter: out[x] = in[x] - in[x - bpp] (mod 256), bpp = 6 bytes (RGB16).
     raw = np.empty((h, 1 + w * 6), dtype=np.uint8)
-    raw[:, 0] = 0  # filter type: None
-    raw[:, 1:] = np.ascontiguousarray(arr.astype(">u2")).view(np.uint8).reshape(h, w * 6)
+    raw[:, 0] = 1  # filter type: Sub
+    raw[:, 1 : 1 + 6] = be[:, :6]
+    raw[:, 7:] = (be[:, 6:].astype(np.int16) - be[:, :-6].astype(np.int16)) & 0xFF
     idat = zlib.compress(raw.tobytes(), _COMPRESS_LEVEL)
 
     parts = [_PNG_SIGNATURE, _chunk(b"IHDR", ihdr)]

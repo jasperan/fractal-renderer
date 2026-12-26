@@ -45,8 +45,14 @@ def _parse_png_rgb16(path):
     w, h = ihdr
     raw = zlib.decompress(idat)
     rows = np.frombuffer(raw, dtype=np.uint8).reshape(h, 1 + w * 6)
-    assert (rows[:, 0] == 0).all()
-    return np.frombuffer(rows[:, 1:].tobytes(), dtype=">u2").reshape(h, w, 3)
+    ftypes = rows[:, 0]
+    assert np.isin(ftypes, (0, 1)).all()
+    pix = rows[:, 1:].astype(np.int16)
+    if (ftypes == 1).any():
+        for x in range(6, w * 6):
+            mask = ftypes == 1
+            pix[mask, x] = (pix[mask, x] + pix[mask, x - 6]) & 0xFF
+    return np.frombuffer(pix.astype(np.uint8).tobytes(), dtype=">u2").reshape(h, w, 3)
 
 
 def _tiny_flags(out_path, *extra):

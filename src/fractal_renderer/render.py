@@ -163,32 +163,36 @@ class _SampleGrid:
         aa = self.aa
         tw, th = x1 - x0, y1 - y0
         n = aa * aa
-        colvals = np.empty((n, tw), dtype=np.float64)
-        rowvals = np.empty((n, th), dtype=np.float64)
+        # Per-sample origins and per-pixel steps: computed in mpmath at full
+        # precision (so deep-zoom centers keep their digits), then expanded
+        # with vectorized float64 arithmetic.  All deltas are the same order
+        # as half_w, so float64 accumulation over a tile row/column is exact
+        # far below one pixel.
+        col0 = np.empty(n, dtype=np.float64)
+        row0 = np.empty(n, dtype=np.float64)
         with mpmath.workdps(self.dps):
             for s in range(n):
                 ox = mpmath.mpf(float(self.offsets[s, 0]))
                 oy = mpmath.mpf(float(self.offsets[s, 1]))
-                c0 = self.center_re - self.half_w + ox * self.dx
-                r0 = self.center_im + self.half_h - oy * self.dy
-                x_acc = c0 + x0 * self.dx
                 if deltas:
-                    for i in range(tw):
-                        colvals[s, i] = float(x_acc - self.center_re)
-                        x_acc += self.dx
+                    # delta origin at pixel index 0 (center-relative)
+                    col0[s] = float(-self.half_w + ox * self.dx)
+                    row0[s] = float(self.half_h - oy * self.dy)
                 else:
-                    for i in range(tw):
-                        colvals[s, i] = float(x_acc)
-                        x_acc += self.dx
-                y_acc = r0 - y0 * self.dy
-                if deltas:
-                    for j in range(th):
-                        rowvals[s, j] = float(y_acc - self.center_im)
-                        y_acc -= self.dy
-                else:
-                    for j in range(th):
-                        rowvals[s, j] = float(y_acc)
-                        y_acc -= self.dy
+                    col0[s] = float(
+                        self.center_re - self.half_w + ox * self.dx
+                    )
+                    row0[s] = float(
+                        self.center_im + self.half_h - oy * self.dy
+                    )
+            dxf = float(self.dx)
+            dyf = float(self.dy)
+        # Absolute pixel index (x0 + i): tile-local and full-image paths use
+        # the identical formula, so tiling never changes a coordinate's bits.
+        xidx = np.arange(x0, x1, dtype=np.float64)
+        yidx = np.arange(y0, y1, dtype=np.float64)
+        colvals = col0[:, None] + (xidx * dxf)[None, :]
+        rowvals = row0[:, None] - (yidx * dyf)[None, :]
         # Sample grid is (th*aa) rows x (tw*aa) cols; R = y*aa + sy, C = x*aa + sx.
         C = np.arange(tw * aa)
         R = np.arange(th * aa)
@@ -234,7 +238,7 @@ def _render_tile(
     if numba_num_threads is not None:
         numba.set_num_threads(numba_num_threads)
 
-    from .coloring import colorize_arrays, needed_stats
+    from .coloring import colorize_tile, needed_stats
     from .kernels import bailout_for
 
     aa = max(1, req.render.aa_samples)
@@ -285,16 +289,9 @@ def _render_tile(
     max_iterations = int(it[it >= 0].max()) if (it >= 0).any() else 0
     glitched = int((it == -2).sum())
 
-    # Vectorized colorization of all samples, then average linear RGB over the
-    # aa x aa block.  The sample grid is (th*aa) rows x (tw*aa) cols, row-major.
-    wt = tw * aa
-    img = colorize_arrays(stats, req.color)
-    if aa > 1:
-        chunk = (
-            img.reshape(th, aa, tw, aa, 3).mean(axis=(1, 3)).astype(np.float32)
-        )
-    else:
-        chunk = img.reshape(th, tw, 3).astype(np.float32)
+    # Fused colorization + aa x aa box downsample (one pass, no full-size
+    # float64 image).  The sample grid is (th*aa) rows x (tw*aa) cols.
+    chunk = colorize_tile(stats, req.color, tw, th, aa)
     return x0, y0, x1, y1, chunk, max_iterations, glitched
 
 
@@ -307,9 +304,18 @@ def _worker_init() -> None:
 
 
 def render(
-    req: RenderRequest, on_progress: "Callable[[int, int], None] | None" = None
+    req: RenderRequest,
+    on_progress: "Callable[[int, int], None] | None" = None,
+    orbit=None,
 ) -> RenderResult:
-    """Render ``req``; tiles are processed in parallel when workers > 1."""
+    """Render ``req``; tiles are processed in parallel when workers > 1.
+
+    ``orbit`` optionally supplies a precomputed reference orbit (from
+    :func:`fractal_renderer.perturbation.perturbation_orbit`) so an animation
+    can reuse one high-precision orbit across frames whose centers differ by
+    far less than the reference point's distance to the boundary; when None
+    it is computed from the view center.
+    """
     start = time.perf_counter()
     # Auto-raise the iteration budget for deep views before anything derived
     # from it (reference orbit, tiles) is built (P0-9).
@@ -331,8 +337,7 @@ def render(
 
     # Deep zoom: compute the expensive mpmath reference orbit once and share it
     # with every tile (direct engine leaves it None).
-    orbit = None
-    if _engine_for(req) == "perturbation":
+    if _engine_for(req) == "perturbation" and orbit is None:
         from .perturbation import perturbation_orbit
 
         orbit = perturbation_orbit(req)

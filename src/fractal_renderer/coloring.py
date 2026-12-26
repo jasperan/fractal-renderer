@@ -334,7 +334,7 @@ class _ColorizerImpl:
         if InteriorMode(cfg.interior_mode) is InteriorMode.AVERAGE_Z:
             avg = stats.interior_avg
             if avg == avg and math.isfinite(avg):  # not NaN
-                t = avg * cfg.palette_density + cfg.palette_shift
+                t = avg * cfg.interior_density + cfg.interior_shift
                 return self._palette_at(t - math.floor(t))
         return _unit_rgb(cfg.interior_color)
 
@@ -529,6 +529,90 @@ def _clamp01_nb(v):
     return v
 
 
+@numba.njit(cache=True, inline="always")
+def _color_one_nb(
+    i,
+    mode,
+    it,
+    smooth,
+    stripe,
+    trap,
+    de,
+    iavg,
+    stops,
+    tang,
+    cyclic,
+    is_srgb,
+    density,
+    shift,
+    trap_size,
+    de_oct,
+    int_density,
+    int_shift,
+    avg_interior,
+    interior_r,
+    interior_g,
+    interior_b,
+    bg_r,
+    bg_g,
+    bg_b,
+):
+    """Map one sample to clamped linear RGB (shared by scalar/AA colorizers)."""
+    r = bg_r
+    g = bg_g
+    b = bg_b
+    if it[i] < 0:
+        # Interior pixel: average-z palette value or solid interior color.
+        done = False
+        if avg_interior:
+            avg = iavg[i]
+            if avg == avg and math.isfinite(avg):
+                t = avg * int_density + int_shift
+                r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
+                done = True
+        if not done:
+            r = interior_r
+            g = interior_g
+            b = interior_b
+    elif mode == 0 or mode == 5:  # SMOOTH_ITERATION (INTERIOR falls back)
+        sm = smooth[i]
+        if sm == sm and math.isfinite(sm):
+            t = sm * density * (1.0 / SMOOTH_UNIT) + shift
+            r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
+    elif mode == 1:  # PLAIN_ITERATION: classic iteration bands
+        t = float(it[i]) * density * (1.0 / PLAIN_UNIT) + shift
+        r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
+    elif mode == 2:  # STRIPE_AVERAGE
+        s = stripe[i]
+        if s != s:
+            s = 0.5
+        sm = smooth[i]
+        if sm != sm or not math.isfinite(sm):
+            sm = float(it[i])
+        idx = sm + (2.0 * _clamp01_nb(s) - 1.0) * STRIPE_AMPLITUDE
+        t = idx * density * (1.0 / SMOOTH_UNIT) + shift
+        r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
+    elif mode == 3:  # ORBIT_TRAP
+        tr = trap[i]
+        if tr == tr and math.isfinite(tr):
+            t = (tr / (trap_size if trap_size > 1e-12 else 1e-12)) * density + shift
+            r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
+    elif mode == 4:  # DISTANCE_ESTIMATION
+        d = de[i]
+        if d == d and math.isfinite(d):
+            dd = d if d > 0.0 else 0.0
+            inv_de = 1.0 / (de_oct if de_oct > 1e-9 else DE_OCTAVES)
+            t = (math.log2(1.0 + dd) * inv_de) * density + shift
+            r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
+        else:
+            # No DE (e.g. Newton): fall back to smooth shading.
+            sm = smooth[i]
+            if sm == sm and math.isfinite(sm):
+                t = sm * density * (1.0 / SMOOTH_UNIT) + shift
+                r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
+    return _clamp01_nb(r), _clamp01_nb(g), _clamp01_nb(b)
+
+
 @numba.njit(cache=True, parallel=True)
 def _colorize_core(
     mode,
@@ -546,6 +630,8 @@ def _colorize_core(
     shift,
     trap_size,
     de_oct,
+    int_density,
+    int_shift,
     avg_interior,
     interior_r,
     interior_g,
@@ -556,64 +642,123 @@ def _colorize_core(
     out,
 ):
     n = it.size
-    inv_smooth = 1.0 / SMOOTH_UNIT
-    inv_de = 1.0 / (de_oct if de_oct > 1e-9 else DE_OCTAVES)
-    scale = trap_size if trap_size > 1e-12 else 1e-12
     for i in numba.prange(n):
-        r = bg_r
-        g = bg_g
-        b = bg_b
-        if it[i] < 0:
-            # Interior pixel: average-z palette value or solid interior color.
-            done = False
-            if avg_interior:
-                avg = iavg[i]
-                if avg == avg and math.isfinite(avg):
-                    t = avg * density + shift
-                    r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
-                    done = True
-            if not done:
-                r = interior_r
-                g = interior_g
-                b = interior_b
-        elif mode == 0 or mode == 5:  # SMOOTH_ITERATION (INTERIOR falls back)
-            sm = smooth[i]
-            if sm == sm and math.isfinite(sm):
-                t = sm * density * inv_smooth + shift
-                r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
-        elif mode == 1:  # PLAIN_ITERATION: classic iteration bands
-            t = float(it[i]) * density * (1.0 / PLAIN_UNIT) + shift
-            r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
-        elif mode == 2:  # STRIPE_AVERAGE
-            s = stripe[i]
-            if s != s:
-                s = 0.5
-            sm = smooth[i]
-            if sm != sm or not math.isfinite(sm):
-                sm = float(it[i])
-            idx = sm + (2.0 * _clamp01_nb(s) - 1.0) * STRIPE_AMPLITUDE
-            t = idx * density * inv_smooth + shift
-            r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
-        elif mode == 3:  # ORBIT_TRAP
-            tr = trap[i]
-            if tr == tr and math.isfinite(tr):
-                t = (tr / scale) * density + shift
-                r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
-        elif mode == 4:  # DISTANCE_ESTIMATION
-            d = de[i]
-            if d == d and math.isfinite(d):
-                dd = d if d > 0.0 else 0.0
-                t = (math.log2(1.0 + dd) * inv_de) * density + shift
-                r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
-            else:
-                # No DE (e.g. Newton): fall back to smooth shading.
-                sm = smooth[i]
-                if sm == sm and math.isfinite(sm):
-                    t = sm * density * inv_smooth + shift
-                    r, g, b = _pal_sample_nb(stops, tang, cyclic, is_srgb, t - math.floor(t))
-        out[i, 0] = _clamp01_nb(r)
-        out[i, 1] = _clamp01_nb(g)
-        out[i, 2] = _clamp01_nb(b)
+        r, g, b = _color_one_nb(
+            i, mode, it, smooth, stripe, trap, de, iavg, stops, tang, cyclic,
+            is_srgb, density, shift, trap_size, de_oct, int_density, int_shift,
+            avg_interior, interior_r, interior_g, interior_b, bg_r, bg_g, bg_b,
+        )
+        out[i, 0] = r
+        out[i, 1] = g
+        out[i, 2] = b
+
+
+@numba.njit(cache=True, parallel=True)
+def _colorize_aa_core(
+    mode,
+    aa,
+    tw,
+    th,
+    it,
+    smooth,
+    stripe,
+    trap,
+    de,
+    iavg,
+    stops,
+    tang,
+    cyclic,
+    is_srgb,
+    density,
+    shift,
+    trap_size,
+    de_oct,
+    int_density,
+    int_shift,
+    avg_interior,
+    interior_r,
+    interior_g,
+    interior_b,
+    bg_r,
+    bg_g,
+    bg_b,
+    out,
+):
+    """Fused colorize + aa x aa box downsample: writes (th, tw, 3) float32.
+
+    Sample index for output pixel (py, px) and subsample (sy, sx) is
+    ``(py*aa + sy) * (tw*aa) + (px*aa + sx)`` (row-major over the aa-expanded
+    sample grid, matching ``_SampleGrid.tile_coords``).  Accumulates in
+    float64, identical to colorizing every sample and taking the block mean.
+    """
+    inv_n = 1.0 / (aa * aa)
+    wt = tw * aa
+    for py in numba.prange(th):
+        for px in range(tw):
+            ar = 0.0
+            ag = 0.0
+            ab = 0.0
+            for sy in range(aa):
+                base = (py * aa + sy) * wt + px * aa
+                for sx in range(aa):
+                    i = base + sx
+                    r, g, b = _color_one_nb(
+                        i, mode, it, smooth, stripe, trap, de, iavg, stops, tang,
+                        cyclic, is_srgb, density, shift, trap_size, de_oct,
+                        int_density, int_shift, avg_interior, interior_r,
+                        interior_g, interior_b, bg_r, bg_g, bg_b,
+                    )
+                    ar += r
+                    ag += g
+                    ab += b
+            out[py, px, 0] = ar * inv_n
+            out[py, px, 1] = ag * inv_n
+            out[py, px, 2] = ab * inv_n
+
+
+def _colorize_args(stats: dict[str, np.ndarray], cfg: ColorConfig):
+    """Prepare contiguous stat arrays and palette arguments for the cores."""
+    it = np.ascontiguousarray(stats["iterations"], dtype=np.int32)
+    n = it.size
+    nan = np.full(n, np.nan, dtype=np.float64)
+
+    def arr(key: str) -> np.ndarray:
+        a = stats.get(key)
+        if a is None:
+            return nan
+        return np.ascontiguousarray(a, dtype=np.float64)
+
+    pal = get_palette(cfg.palette)
+    stops = np.ascontiguousarray(pal.stops, dtype=np.float64)
+    tang = np.ascontiguousarray(pal._tangents, dtype=np.float64)
+    ir, ig, ib = _unit_rgb(cfg.interior_color)
+    br, bg, bb = _unit_rgb(cfg.background_color)
+    return (
+        _MODE_CODES[ColorMode(cfg.mode)],
+        it,
+        arr("smooth"),
+        arr("stripe"),
+        arr("trap"),
+        arr("de"),
+        arr("interior_avg"),
+        stops,
+        tang,
+        bool(pal.cyclic),
+        bool(pal.space == "srgb"),
+        float(cfg.palette_density),
+        float(cfg.palette_shift),
+        float(cfg.trap_size),
+        float(cfg.de_octaves),
+        float(cfg.interior_density),
+        float(cfg.interior_shift),
+        bool(InteriorMode(cfg.interior_mode) is InteriorMode.AVERAGE_Z),
+        ir,
+        ig,
+        ib,
+        br,
+        bg,
+        bb,
+    )
 
 
 def colorize_arrays(
@@ -626,50 +771,24 @@ def colorize_arrays(
     result is numerically equivalent to :meth:`Colorizer.map` applied to every
     sample.
     """
-    it = np.ascontiguousarray(stats["iterations"], dtype=np.int32)
-    n = it.size
-    nan = np.full(n, np.nan, dtype=np.float64)
+    args = _colorize_args(stats, cfg)
+    out = np.empty((args[1].size, 3), dtype=np.float64)
+    _colorize_core(*args, out)
+    return out
 
-    def arr(key: str) -> np.ndarray:
-        a = stats.get(key)
-        if a is None:
-            return nan
-        return np.ascontiguousarray(a, dtype=np.float64)
 
-    smooth = arr("smooth")
-    stripe = arr("stripe")
-    trap = arr("trap")
-    de = arr("de")
-    iavg = arr("interior_avg")
-    pal = get_palette(cfg.palette)
-    stops = np.ascontiguousarray(pal.stops, dtype=np.float64)
-    tang = np.ascontiguousarray(pal._tangents, dtype=np.float64)
-    ir, ig, ib = _unit_rgb(cfg.interior_color)
-    br, bg, bb = _unit_rgb(cfg.background_color)
-    out = np.empty((n, 3), dtype=np.float64)
-    _colorize_core(
-        _MODE_CODES[ColorMode(cfg.mode)],
-        it,
-        smooth,
-        stripe,
-        trap,
-        de,
-        iavg,
-        stops,
-        tang,
-        bool(pal.cyclic),
-        bool(pal.space == "srgb"),
-        float(cfg.palette_density),
-        float(cfg.palette_shift),
-        float(cfg.trap_size),
-        float(cfg.de_octaves),
-        bool(InteriorMode(cfg.interior_mode) is InteriorMode.AVERAGE_Z),
-        ir,
-        ig,
-        ib,
-        br,
-        bg,
-        bb,
-        out,
+def colorize_tile(
+    stats: dict[str, np.ndarray], cfg: ColorConfig, tw: int, th: int, aa: int
+) -> np.ndarray:
+    """Colorize a tile and box-downsample ``aa x aa`` subsamples in one pass.
+
+    Returns ``(th, tw, 3)`` float32 linear RGB.  Numerically identical to
+    ``colorize_arrays(...).reshape(th, aa, tw, aa, 3).mean(axis=(1, 3))`` but
+    avoids materializing the full ``(th*aa*tw*aa, 3)`` float64 image.
+    """
+    args = _colorize_args(stats, cfg)
+    out = np.empty((th, tw, 3), dtype=np.float32)
+    _colorize_aa_core(
+        args[0], int(aa), int(tw), int(th), *args[1:], out
     )
     return out

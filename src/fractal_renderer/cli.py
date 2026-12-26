@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import math
 import os
 import tomllib
 from typing import Any, NoReturn
@@ -74,6 +75,8 @@ _FLOAT_FIELDS = {
     ("color", "exposure"),
     ("color", "gamma"),
     ("color", "de_octaves"),
+    ("color", "interior_density"),
+    ("color", "interior_shift"),
     ("kernel", "bailout"),
 }
 _BOOL_FIELDS = {("render", "progressive"), ("view", "auto_iterations")}
@@ -199,6 +202,10 @@ def _validate_request(req: RenderRequest) -> None:
         raise ConfigError(f"gamma: must be > 0, got {req.color.gamma}")
     if req.color.de_octaves < 0:
         raise ConfigError(f"de_octaves: must be >= 0, got {req.color.de_octaves}")
+    if not (req.color.interior_density >= 0):
+        raise ConfigError(
+            f"interior_density: must be >= 0, got {req.color.interior_density}"
+        )
     if req.kernel.bailout < 0:
         raise ConfigError(f"bailout: must be >= 0, got {req.kernel.bailout}")
     if req.render.progressive_step < 1:
@@ -371,6 +378,12 @@ def render(
     ),
     trap_size: float | None = typer.Option(None, "--trap-size", help="Orbit-trap size."),
     interior: str | None = typer.Option(None, "--interior", help="solid|average_z"),
+    interior_density: float | None = typer.Option(
+        None, "--interior-density", help="Interior average_z palette cycles."
+    ),
+    interior_shift: float | None = typer.Option(
+        None, "--interior-shift", help="Interior average_z palette offset in turns."
+    ),
     interior_color: str | None = typer.Option(
         None, "--interior-color", help="Interior sRGB color as R,G,B (0-255)."
     ),
@@ -435,6 +448,8 @@ def render(
         ("color", "trap_shape"): trap_shape,
         ("color", "trap_size"): trap_size,
         ("color", "interior_mode"): interior,
+        ("color", "interior_density"): interior_density,
+        ("color", "interior_shift"): interior_shift,
         ("output", "path"): output,
         ("output", "format"): format,
         ("render", "workers"): workers,
@@ -629,6 +644,333 @@ def palettes_show(
         )
         swatches.append(f"#{r:02x}{g:02x}{b:02x}")
     typer.echo(" ".join(swatches))
+
+
+@app.command()
+def animate(
+    params_toml: str | None = typer.Argument(
+        None, metavar="PARAMS_TOML", help="Optional TOML parameter file (base frame)."
+    ),
+    output: str = typer.Option("animation.mp4", "--output", "-o", help="Output video path (.mp4)."),
+    duration: float = typer.Option(10.0, "--duration", help="Clip length in seconds."),
+    fps: int = typer.Option(60, "--fps", help="Frames per second."),
+    zoom_from: str | None = typer.Option(None, "--zoom-from", help="Starting zoom (default: view zoom)."),
+    zoom_to: str | None = typer.Option(None, "--zoom-to", help="Ending zoom (default: zoom-from)."),
+    center_to: str | None = typer.Option(None, "--center-to", help="Ending center RE,IM (default: fixed)."),
+    dive_to: str | None = typer.Option(
+        None,
+        "--dive-to",
+        help="Target zoom for a boundary-drifting dive (auto-searches centers).",
+    ),
+    dive_factor: float = typer.Option(10.0, "--dive-factor", help="Zoom factor per dive step."),
+    dive_probe_iters: int = typer.Option(4000, "--dive-probe-iters", help="Probe iteration budget."),
+    easing: str = typer.Option("ease_in_out", "--easing", help="linear|ease_in|ease_out|ease_in_out"),
+    crf: int = typer.Option(16, "--crf", help="x264 quality (lower = better)."),
+    preset: str = typer.Option("medium", "--preset", help="x264 preset."),
+    codec: str = typer.Option("libx264", "--codec", help="ffmpeg video encoder."),
+    keyframe_interval: int = typer.Option(
+        0, "--keyframe-interval", help="GOP length in frames (0 = one per second)."
+    ),
+    max_iterations: int | None = typer.Option(
+        None, "--max-iterations", help="Fixed iteration budget for every frame."
+    ),
+    formula: str | None = typer.Option(None, "--formula", help="mandelbrot|julia|burning_ship|newton"),
+    center: str | None = typer.Option(None, "--center", help="Center as RE,IM."),
+    julia_c: str | None = typer.Option(None, "--julia-c", help="Julia constant RE,IM."),
+    power: int | None = typer.Option(None, "--power", help="Exponent p."),
+    zoom: str | None = typer.Option(None, "--zoom", help="Base zoom."),
+    iterations: int | None = typer.Option(None, "--iterations", help="Base iteration budget."),
+    width: int | None = typer.Option(None, "--width", help="Frame width."),
+    height: int | None = typer.Option(None, "--height", help="Frame height."),
+    aa: int | None = typer.Option(None, "--aa", help="NxN supersampling (1 = off)."),
+    coloring: str | None = typer.Option(None, "--coloring", help="Coloring mode."),
+    palette: str | None = typer.Option(None, "--palette", help="Palette name or inline spec."),
+    palette_density: float | None = typer.Option(None, "--palette-density", help="Palette cycles."),
+    palette_shift: float | None = typer.Option(None, "--palette-shift", help="Palette offset in turns."),
+    interior: str | None = typer.Option(None, "--interior", help="solid|average_z"),
+    interior_density: float | None = typer.Option(None, "--interior-density", help="Interior palette cycles."),
+    interior_shift: float | None = typer.Option(None, "--interior-shift", help="Interior palette offset."),
+    bailout: float | None = typer.Option(None, "--bailout", help="Squared escape radius (0 = auto)."),
+    auto_iterations: bool | None = typer.Option(
+        None, "--auto-iterations/--no-auto-iterations", help="Auto-raise iterations at depth."
+    ),
+    reuse_orbit: bool = typer.Option(
+        True, "--reuse-orbit/--no-reuse-orbit", help="Share the reference orbit across frames."
+    ),
+    dump_config: bool = typer.Option(
+        False, "--dump-config", help="Print the effective base config as TOML and exit."
+    ),
+) -> None:
+    """Render a zoom/pan animation (frames piped directly to ffmpeg)."""
+    from .animate import AnimationError, AnimationSpec, render_animation
+
+    overrides: dict[tuple[str, str], Any] = {
+        ("kernel", "formula"): formula,
+        ("kernel", "power"): power,
+        ("view", "zoom"): zoom,
+        ("view", "iterations"): iterations,
+        ("render", "width"): width,
+        ("render", "height"): height,
+        ("render", "aa_samples"): aa,
+        ("color", "mode"): coloring,
+        ("color", "palette"): palette,
+        ("color", "palette_density"): palette_density,
+        ("color", "palette_shift"): palette_shift,
+        ("color", "interior_mode"): interior,
+        ("color", "interior_density"): interior_density,
+        ("color", "interior_shift"): interior_shift,
+        ("kernel", "bailout"): bailout,
+        ("view", "auto_iterations"): auto_iterations,
+    }
+    if center is not None:
+        parts = center.split(",")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            _err(f"center: expected 'RE,IM', got {center!r}", 1)
+        overrides[("view", "center_re")] = parts[0].strip()
+        overrides[("view", "center_im")] = parts[1].strip()
+    if julia_c is not None:
+        parts = julia_c.split(",")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
+        overrides[("kernel", "c_re")] = parts[0].strip()
+        overrides[("kernel", "c_im")] = parts[1].strip()
+    try:
+        req = build_request(params_toml, overrides)
+    except ConfigError as e:
+        _err(str(e), 1)
+
+    if dump_config:
+        typer.echo(_dump_config_toml(req))
+        raise typer.Exit(0)
+
+    center_to_pair: tuple[str, str] | None = None
+    if center_to is not None:
+        parts = center_to.split(",")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            _err(f"center-to: expected 'RE,IM', got {center_to!r}", 1)
+        center_to_pair = (parts[0].strip(), parts[1].strip())
+    center_path = None
+    if dive_to is not None:
+        from .dive import find_dive_path
+
+        start_zoom = zoom_from or req.view.zoom
+        try:
+            keyframes = find_dive_path(
+                req.view.center_re,
+                req.view.center_im,
+                start_zoom,
+                dive_to,
+                kernel=req.kernel,
+                factor=dive_factor,
+                probe_iterations=dive_probe_iters,
+            )
+        except Exception as e:
+            _err(f"dive: {e}", 2)
+        center_path = tuple((k.zoom, k.center_re, k.center_im) for k in keyframes)
+        typer.echo(
+            f"dive path: {len(center_path)} keyframes, zoom {start_zoom} -> {dive_to}",
+            err=True,
+        )
+    try:
+        spec = AnimationSpec(
+            duration=duration,
+            fps=fps,
+            zoom_from=zoom_from,
+            zoom_to=zoom_to,
+            center_to=center_to_pair,
+            easing=easing,
+            crf=crf,
+            preset=preset,
+            codec=codec,
+            keyframe_interval=keyframe_interval,
+            max_iterations=max_iterations,
+            reuse_orbit=reuse_orbit,
+            center_path=center_path,
+        )
+    except AnimationError as e:
+        _err(str(e), 1)
+
+    def _progress(done: int, total: int, elapsed: float) -> None:
+        if done == total or done == 1 or done % max(1, total // 10) == 0:
+            eta = elapsed / done * (total - done) if done else 0.0
+            typer.echo(
+                f"frame {done}/{total} ({elapsed:.1f}s elapsed, ~{eta:.0f}s remaining)",
+                err=True,
+            )
+
+    try:
+        summary = render_animation(req, spec, output, on_frame=_progress)
+    except AnimationError as e:
+        _err(f"animate: {e}", 2)
+    except Exception as e:  # render or encode failure
+        _err(f"animate failed: {e}", 2)
+    typer.echo(
+        f"wrote {summary['output']} ({summary['width']}x{summary['height']} @ "
+        f"{summary['fps']} fps, {summary['frames']} frames, "
+        f"{summary['duration']:.1f}s) in {summary['seconds']:.1f}s "
+        f"({summary['engine']} engine)"
+    )
+
+
+@app.command()
+def random(
+    count: int = typer.Option(1, "--count", "-n", help="How many fractals to keep."),
+    output: str = typer.Option("random.png", "--output", "-o", help="Output path (or prefix with {i})."),
+    seed: int = typer.Option(0, "--seed", help="Random seed (deterministic)."),
+    candidates: int = typer.Option(
+        0, "--candidates", help="Preview pool size (0 = 6x count, min 48)."
+    ),
+    width: int = typer.Option(1920, "--width", help="Final render width."),
+    height: int = typer.Option(1080, "--height", help="Final render height."),
+    aa: int = typer.Option(2, "--aa", help="Final render supersampling."),
+    preview_width: int = typer.Option(160, "--preview-width", help="Preview width for scoring."),
+    preview_height: int = typer.Option(90, "--preview-height", help="Preview height for scoring."),
+    deep_probability: float = typer.Option(
+        0.35, "--deep-probability", help="Chance a Mandelbrot candidate is a deep-zoom anchor."
+    ),
+    min_distance: float = typer.Option(
+        0.22, "--min-distance", help="Fingerprint distance for diversity."
+    ),
+    toml_out: str | None = typer.Option(
+        None, "--toml", help="Write the winning request(s) as TOML ({i} = index)."
+    ),
+    frames: int = typer.Option(
+        0, "--frames", help="If > 0, render a zoom animation of this many seconds per pick."
+    ),
+    fps: int = typer.Option(60, "--fps", help="Animation fps when --frames > 0."),
+) -> None:
+    """Discover random fractals, score previews, and render the best ones."""
+    from .randomizer import find_candidates
+    from .render import render as render_fn
+    from .output import write
+
+    if count < 1:
+        _err(f"count: must be >= 1, got {count}", 1)
+
+    def _progress(done: int, total: int) -> None:
+        if done == total or done % max(1, total // 10) == 0:
+            typer.echo(f"scoring {done}/{total}", err=True)
+
+    try:
+        picks = find_candidates(
+            count,
+            seed=seed,
+            candidates=candidates or None,
+            width=preview_width,
+            height=preview_height,
+            min_distance=min_distance,
+            deep_probability=deep_probability,
+            on_progress=_progress,
+        )
+    except Exception as e:
+        _err(f"random: search failed: {e}", 2)
+    if not picks:
+        _err("random: no candidates produced a renderable image", 2)
+
+    multi = count > 1 or "{i}" in output
+    for idx, cand in enumerate(picks):
+        req = cand.request
+        req = dataclasses.replace(
+            req,
+            render=dataclasses.replace(
+                req.render, width=width, height=height, aa_samples=aa
+            ),
+        )
+        suffix = f"{idx + 1:02d}" if multi else ""
+        out_path = output.replace("{i}", suffix) if "{i}" in output else (
+            output if not multi else output.replace(".png", f"-{suffix}.png")
+        )
+        req = dataclasses.replace(req, output=dataclasses.replace(req.output, path=out_path))
+        if toml_out:
+            tpath = toml_out.replace("{i}", suffix) if "{i}" in toml_out else (
+                toml_out if not multi else toml_out.replace(".toml", f"-{suffix}.toml")
+            )
+            parent = os.path.dirname(os.path.abspath(tpath))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(tpath, "w") as f:
+                f.write(_dump_config_toml(req))
+        s = cand.score
+        typer.echo(
+            f"[{idx + 1}/{len(picks)}] score={s.total:.3f} (struct {s.structure:.2f} bal {s.balance:.2f} "
+            f"color {s.color:.2f} contrast {s.contrast:.2f}) "
+            f"{req.kernel.formula.value} p={req.kernel.power} zoom={req.view.zoom} "
+            f"mode={req.color.mode.value} palette={req.color.palette}"
+        )
+        if frames > 0:
+            from .animate import AnimationError, AnimationSpec, render_animation
+            from .dive import find_dive_path
+
+            z_start = req.view.zoom
+            z_end = _zoom_target(z_start)
+            # Dive along the boundary so the clip stays rich as it descends.
+            try:
+                kfs = find_dive_path(
+                    req.view.center_re,
+                    req.view.center_im,
+                    z_start,
+                    z_end,
+                    kernel=req.kernel,
+                    factor=10.0,
+                    probe_iterations=min(4000, int(req.view.iterations)),
+                )
+                center_path = tuple((k.zoom, k.center_re, k.center_im) for k in kfs)
+            except Exception:
+                center_path = None
+            # Iteration budget for the clip: grow with depth (the renderer's
+            # auto-iterations only applies to a single view's zoom).
+            z_end_f = float(to_mpf(z_end))
+            auto_it = max(
+                int(req.view.iterations),
+                int(500 * max(1, math.ceil(math.log10(max(z_end_f, 1.0))))),
+            )
+            spec = AnimationSpec(
+                duration=float(frames),
+                fps=fps,
+                zoom_from=z_start,
+                zoom_to=z_end,
+                easing="ease_in_out",
+                max_iterations=auto_it,
+                center_path=center_path,
+            )
+            vout = out_path.rsplit(".", 1)[0] + ".mp4"
+            try:
+                summary = render_animation(req, spec, vout)
+            except AnimationError as e:
+                _err(f"random: animation failed: {e}", 2)
+            typer.echo(
+                f"    wrote {vout} ({summary['frames']} frames @ {summary['fps']} fps) "
+                f"in {summary['seconds']:.1f}s"
+            )
+        else:
+            try:
+                result = render_fn(req)
+                out_path = write(req, result)
+            except Exception as e:
+                _err(f"random: render failed: {e}", 2)
+            typer.echo(
+                f"    wrote {out_path} ({width}x{height}) in {result.stats_summary['seconds']:.2f}s"
+            )
+
+
+def _zoom_target(zoom: str, factor: float = 100.0, cap: str = "1e12") -> str:
+    """Ending zoom for a random clip: ``zoom * factor``, capped at ``cap``."""
+    from .precision import to_mpf as _to_mpf
+
+    z = _to_mpf(zoom)
+    z2 = z * factor
+    c = _to_mpf(cap)
+    if z2 > c:
+        z2 = c
+    if z2 <= z:
+        z2 = z * 2
+    return mpmath_nstr(z2, 16)
+
+
+def mpmath_nstr(v, digits: int = 16) -> str:
+    import mpmath
+
+    return mpmath.nstr(v, digits)
 
 
 @app.command()

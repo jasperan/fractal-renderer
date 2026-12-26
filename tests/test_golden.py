@@ -20,7 +20,7 @@ TOLERANCE_LSB = 2  # 2 / 65535 per channel
 
 
 def _decode_png16_rgb(path: Path) -> np.ndarray:
-    """Decode a 16-bit truecolor PNG (filter type 0) to (H, W, 3) uint16."""
+    """Decode a 16-bit truecolor PNG (filter 0 or Sub) to (H, W, 3) uint16."""
     data = path.read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     pos = 8
@@ -43,8 +43,15 @@ def _decode_png16_rgb(path: Path) -> np.ndarray:
     row_bytes = 1 + w * 6
     assert len(raw) == h * row_bytes
     rows = np.frombuffer(raw, dtype=np.uint8).reshape(h, row_bytes)
-    assert (rows[:, 0] == 0).all(), "golden decoder only supports filter type 0"
-    return np.frombuffer(rows[:, 1:].tobytes(), dtype=">u2").reshape(h, w, 3)
+    ftypes = rows[:, 0]
+    assert np.isin(ftypes, (0, 1)).all(), "unsupported PNG filter type"
+    pix = rows[:, 1:].astype(np.int16)
+    if (ftypes == 1).any():
+        # Sub: out[x] = in[x] - in[x - 6] (mod 256), bpp = 6 bytes.
+        for x in range(6, w * 6):
+            mask = ftypes == 1
+            pix[mask, x] = (pix[mask, x] + pix[mask, x - 6]) & 0xFF
+    return np.frombuffer(pix.astype(np.uint8).tobytes(), dtype=">u2").reshape(h, w, 3)
 
 
 def test_golden_image(tmp_path):

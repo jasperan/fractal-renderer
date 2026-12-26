@@ -65,19 +65,24 @@ class ViewConfig:
 @dataclass(frozen=True)
 class ColorConfig:
     mode: ColorMode = ColorMode.SMOOTH_ITERATION
-    palette: str = "inferno"
+    palette: str = "abyss"
     palette_shift: float = 0.0
-    palette_density: float = 1.0
+    palette_density: float = 0.3
     stripe_frequency: float = 5.0
     stripe_width: float = 0.0
     trap_shape: Literal["point", "circle", "cross", "diagonal"] = "circle"
     trap_size: float = 1.0
-    interior_mode: InteriorMode = InteriorMode.SOLID
+    interior_mode: InteriorMode = InteriorMode.AVERAGE_Z
     interior_color: tuple[int, int, int] = (0, 0, 0)
     background_color: tuple[int, int, int] = (0, 0, 0)
     exposure: float = 1.0       # linear-light multiplier before sRGB encode
     gamma: float = 1.0          # power curve applied after exposure (1 = off)
     de_octaves: float = 4.0     # DE mode: palette cycles per 4 octaves; 0 = auto
+    # Interior (average_z) palette mapping: t = interior_avg * interior_density
+    # + interior_shift.  Independent of palette_density so the shaded set can
+    # use a different slice of the palette than the exterior.
+    interior_density: float = 0.5
+    interior_shift: float = 0.1
 
 
 @dataclass(frozen=True)

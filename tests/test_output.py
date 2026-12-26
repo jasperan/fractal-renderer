@@ -67,13 +67,16 @@ def test_png16_bit_depth(tmp_path):
     }
     assert texts == {"Software": "fractal-renderer", "Comment": "hi"}
 
-    # Scanlines: filter 0, big-endian uint16 RGB, max value 65535 achievable.
+    # Scanlines: Sub filter (type 1), big-endian uint16 RGB, max 65535 achievable.
     row_bytes = 1 + 6 * 3 * 2
     assert len(raw) == 4 * row_bytes
     pixels = np.frombuffer(raw, dtype=np.uint8).reshape(4, row_bytes)
-    assert (pixels[:, 0] == 0).all()
+    assert (pixels[:, 0] == 1).all()
+    pix = pixels[:, 1:].astype(np.int16)
+    for x in range(6, 6 * 6):
+        pix[:, x] = (pix[:, x] + pix[:, x - 6]) & 0xFF
     samples = np.frombuffer(
-        pixels[:, 1:].tobytes(), dtype=">u2"
+        pix.astype(np.uint8).tobytes(), dtype=">u2"
     ).reshape(4, 6, 3)
     assert samples[0, 0].tolist() == [65535, 65535, 65535]
     assert samples[0, 1].tolist() == [0, 0, 0]
@@ -98,7 +101,10 @@ def test_png16_deterministic_and_roundtrip(tmp_path):
     assert ihdr["bit_depth"] == 16 and ihdr["color_type"] == 2
     row_bytes = 1 + 8 * 6
     rows = np.frombuffer(raw, dtype=np.uint8).reshape(8, row_bytes)
-    arr = np.frombuffer(rows[:, 1:].tobytes(), dtype=">u2").reshape(8, 8, 3)
+    pix = rows[:, 1:].astype(np.int16)
+    for x in range(6, 8 * 6):
+        pix[:, x] = (pix[:, x] + pix[:, x - 6]) & 0xFF
+    arr = np.frombuffer(pix.astype(np.uint8).tobytes(), dtype=">u2").reshape(8, 8, 3)
     # Linear -> sRGB encode then quantize, within 1 LSB.
     lin = np.clip(img.astype(np.float64), 0.0, 1.0)
     srgb = np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
@@ -118,7 +124,14 @@ def _read_samples(path) -> np.ndarray:
     h, w = ihdr["height"], ihdr["width"]
     row_bytes = 1 + w * 6
     rows = np.frombuffer(raw, dtype=np.uint8).reshape(h, row_bytes)
-    return np.frombuffer(rows[:, 1:].tobytes(), dtype=">u2").reshape(h, w, 3)
+    ftypes = rows[:, 0]
+    assert np.isin(ftypes, (0, 1)).all()
+    pix = rows[:, 1:].astype(np.int16)
+    if (ftypes == 1).any():
+        for x in range(6, w * 6):
+            mask = ftypes == 1
+            pix[mask, x] = (pix[mask, x] + pix[mask, x - 6]) & 0xFF
+    return np.frombuffer(pix.astype(np.uint8).tobytes(), dtype=">u2").reshape(h, w, 3)
 
 
 def test_write_png16_exposure_and_gamma(tmp_path):
