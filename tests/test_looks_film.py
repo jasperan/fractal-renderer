@@ -213,11 +213,15 @@ def test_film_cli_encodes_every_frame(tmp_path):
     assert res.exit_code == 0, res.output
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v",
-         "-show_entries", "stream=nb_read_frames,width,height", "-of", "json", str(out)],
+         "-show_entries", "stream=nb_read_frames,width,height,color_range,color_space,"
+         "color_transfer,color_primaries", "-of", "json", str(out)],
         capture_output=True, check=True,
     )
     stream = json.loads(probe.stdout)["streams"][0]
     assert (stream["width"], stream["height"], stream["nb_read_frames"]) == (96, 54, "12")
+    # Untagged video is shown with whatever colors the player guesses.
+    tags = ("color_range", "color_space", "color_transfer", "color_primaries")
+    assert [stream.get(k) for k in tags] == ["tv", "bt709", "bt709", "bt709"]
 
 
 @pytest.mark.parametrize("args", [["--looks", "porcelain,gilded"], ["--zoom-from", "1e9"],

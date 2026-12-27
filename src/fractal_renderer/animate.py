@@ -279,10 +279,10 @@ def open_encoder(
     kf = int(keyframe_interval) or int(spec.fps)
     # Explicit matrix + tags: HD players assume BT.709, but ffmpeg would
     # otherwise convert RGB with the implicit BT.601 matrix, shifting hues.
-    matrix = primaries = transfer = "bt709"
+    matrix = space = primaries = transfer = "bt709"
     extra: list[str] = []
     if hdr != "none":
-        matrix, primaries = "bt2020", "bt2020"
+        matrix, space, primaries = "bt2020", "bt2020nc", "bt2020"
         transfer = {"hlg": "arib-std-b67", "pq": "smpte2084"}[hdr]
         params = "log-level=error"
         if hdr == "pq":
@@ -309,11 +309,10 @@ def open_encoder(
         "-crf", str(int(spec.crf)),
         "-pix_fmt", spec.pixel_format,
         "-g", str(kf),
-        "-vf", f"scale=in_range=full:out_range=tv:out_color_matrix={matrix}",
-        "-colorspace", "bt2020nc" if matrix == "bt2020" else matrix,
-        "-color_primaries", primaries,
-        "-color_trc", transfer,
-        "-color_range", "tv",
+        # The tags go on the frames: ffmpeg 8 ignores the output options for them.
+        "-vf",
+        f"scale=in_range=full:out_range=tv:out_color_matrix={matrix},"
+        f"setparams=range=tv:colorspace={space}:color_primaries={primaries}:color_trc={transfer}",
         *extra,
         "-movflags", "+faststart",
         output,
