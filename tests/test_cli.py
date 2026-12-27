@@ -378,8 +378,7 @@ def test_validation_new_fields(tmp_path):
     assert res.exit_code == 0, res.output
 
 
-def test_render_warnings(tmp_path):
-    """All-interior, glitch, and short-reference warnings go to stderr (P0-9/P0-10)."""
+def test_all_interior_warning(tmp_path):
     out = tmp_path / "w.png"
     # All interior: iterations=1 deep inside the period-2 bulb (every pixel
     # of the view stays interior); auto-iterations off so the budget stays 1.
@@ -392,12 +391,6 @@ def test_render_warnings(tmp_path):
     )
     assert res.exit_code == 0, res.output
     assert "warning: all pixels are interior at iterations=1; try --iterations 2" in res.output
-
-    # Short reference orbit warning (no deep render needed: shallow zoom
-    # still triggers the advisory when reference-iters < iterations).
-    res = runner.invoke(app, _tiny_flags(out, "--reference-iters", "10", "--iterations", "40"))
-    assert res.exit_code == 0, res.output
-    assert "warning: max_reference_iterations=10 is below iterations=40" in res.output
 
 
 def test_palettes_list_and_show(tmp_path):

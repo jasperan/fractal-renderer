@@ -22,6 +22,7 @@ from .config import (
     ColorMode,
     Formula,
     InteriorMode,
+    IterationScale,
     KernelConfig,
     OutputConfig,
     OutputFormat,
@@ -29,6 +30,7 @@ from .config import (
     RenderRequest,
     ViewConfig,
 )
+from .looks import DEFAULT_LOOK, LOOKS
 from .precision import to_mpf
 
 __all__ = ["app", "main", "build_request"]
@@ -77,6 +79,16 @@ _FLOAT_FIELDS = {
     ("color", "de_octaves"),
     ("color", "interior_density"),
     ("color", "interior_shift"),
+    ("color", "palette_filter"),
+    ("color", "relief"),
+    ("color", "relief_width"),
+    ("color", "light_azimuth"),
+    ("color", "light_elevation"),
+    ("color", "ambient"),
+    ("color", "specular"),
+    ("color", "shininess"),
+    ("color", "edge_strength"),
+    ("color", "edge_width"),
     ("kernel", "bailout"),
 }
 _BOOL_FIELDS = {("render", "progressive"), ("view", "auto_iterations")}
@@ -90,12 +102,37 @@ _HP_FIELDS = {
 _RGB_FIELDS = {
     ("color", "interior_color"),
     ("color", "background_color"),
+    ("color", "edge_color"),
 }
 
 
 def _err(msg: str, code: int) -> NoReturn:
     typer.echo(msg, err=True)
     raise typer.Exit(code)
+
+
+_DEVICE_HELP = (
+    "cpu|gpu|auto (NVIDIA, needs the cuda extra; auto uses the GPU where it is faster)."
+)
+
+
+def _use_device(device: str) -> None:
+    from . import gpu
+
+    try:
+        gpu.use(device)
+    except ValueError as e:
+        _err(f"device: {e}", 1)
+    except gpu.GpuError as e:
+        _err(f"device: {e}", 2)
+
+
+def _pair(label: str, raw: str) -> tuple[str, str]:
+    """Split a RE,IM option, keeping the decimals as strings."""
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 2 or not all(parts):
+        _err(f"{label}: expected 'RE,IM', got {raw!r}", 1)
+    return parts[0], parts[1]
 
 
 def _coerce(section: str, field: str, value: Any) -> Any:
@@ -149,6 +186,14 @@ def _coerce(section: str, field: str, value: Any) -> Any:
             raise ConfigError(
                 f"interior_mode: unknown interior mode {value!r} (expected one of {opts})"
             ) from None
+    if (section, field) == ("color", "iteration_scale"):
+        try:
+            return IterationScale(value)
+        except ValueError:
+            opts = ", ".join(m.value for m in IterationScale)
+            raise ConfigError(
+                f"iteration_scale: unknown scale {value!r} (expected one of {opts})"
+            ) from None
     if (section, field) == ("color", "trap_shape"):
         if value not in _TRAP_SHAPES:
             raise ConfigError(
@@ -182,17 +227,31 @@ def _coerce(section: str, field: str, value: Any) -> Any:
     raise ConfigError(f"{key}: unknown key")
 
 
+def _with_look(color: ColorConfig, name: Any) -> ColorConfig:
+    from .looks import apply_look
+
+    try:
+        return apply_look(color, name)
+    except ValueError as e:
+        raise ConfigError(f"look: {e}") from None
+
+
 def _section_config(section: str, data: Any) -> Any:
     cls = _SECTIONS[section]
     if not isinstance(data, dict):
         raise ConfigError(f"[{section}]: expected a TOML table")
     field_names = {f.name for f in dataclasses.fields(cls)}
+    base = cls()
+    if section == "color" and "look" in data:
+        # `look` is a starting point for the other keys, not a stored field.
+        data = dict(data)
+        base = _with_look(base, data.pop("look"))
     kwargs = {}
     for k, v in data.items():
         if k not in field_names:
             raise ConfigError(f"{section}.{k}: unknown key")
         kwargs[k] = _coerce(section, k, v)
-    return cls(**kwargs)
+    return dataclasses.replace(base, **kwargs)
 
 
 def _validate_request(req: RenderRequest) -> None:
@@ -206,6 +265,17 @@ def _validate_request(req: RenderRequest) -> None:
         raise ConfigError(
             f"interior_density: must be >= 0, got {req.color.interior_density}"
         )
+    c = req.color
+    for name in ("palette_filter", "relief", "relief_width", "specular", "edge_width"):
+        if not getattr(c, name) >= 0:
+            raise ConfigError(f"{name}: must be >= 0, got {getattr(c, name)}")
+    for name in ("ambient", "edge_strength"):
+        if not 0 <= getattr(c, name) <= 1:
+            raise ConfigError(f"{name}: must be in [0, 1], got {getattr(c, name)}")
+    if not 0 < c.light_elevation <= 90:
+        raise ConfigError(f"light_elevation: must be in (0, 90], got {c.light_elevation}")
+    if not c.shininess > 0:
+        raise ConfigError(f"shininess: must be > 0, got {c.shininess}")
     if req.kernel.bailout < 0:
         raise ConfigError(f"bailout: must be >= 0, got {req.kernel.bailout}")
     if req.render.progressive_step < 1:
@@ -218,8 +288,8 @@ def _validate_request(req: RenderRequest) -> None:
         raise ConfigError(f"height: must be >= 1, got {req.render.height}")
     if req.render.aa_samples < 1:
         raise ConfigError(f"aa_samples: must be >= 1, got {req.render.aa_samples}")
-    if req.render.tile_size < 1:
-        raise ConfigError(f"tile_size: must be >= 1, got {req.render.tile_size}")
+    if req.render.tile_size < 0:
+        raise ConfigError(f"tile_size: must be >= 0, got {req.render.tile_size}")
     if req.render.progressive_step < 1:
         raise ConfigError(f"progressive_step: must be >= 1, got {req.render.progressive_step}")
     if req.render.workers < 0:
@@ -259,7 +329,15 @@ def _load_toml(path: str) -> RenderRequest:
     return RenderRequest(**kwargs)
 
 
-def _apply_overrides(req: RenderRequest, overrides: dict[tuple[str, str], Any]) -> RenderRequest:
+def _apply_overrides(
+    req: RenderRequest, overrides: dict[tuple[str, str], Any], default_color: bool
+) -> RenderRequest:
+    overrides = dict(overrides)
+    look = overrides.pop(("color", "look"), None)
+    if look is None and default_color and overrides.get(("color", "mode")) is not None:
+        look = "none"  # a bare coloring mode means that mode, not a lit version of it
+    if look is not None:
+        req = dataclasses.replace(req, color=_with_look(req.color, look))
     sections = {
         "kernel": req.kernel,
         "view": req.view,
@@ -276,9 +354,14 @@ def _apply_overrides(req: RenderRequest, overrides: dict[tuple[str, str], Any]) 
 
 
 def build_request(params_toml: str | None, overrides: dict[tuple[str, str], Any]) -> RenderRequest:
-    """Build a validated RenderRequest: defaults < TOML < overrides."""
-    req = _load_toml(params_toml) if params_toml else RenderRequest()
-    req = _apply_overrides(req, overrides)
+    """Build a validated RenderRequest: defaults < TOML < overrides.
+
+    The default look applies only while nothing describes the colors: a
+    ``[color]`` table starts from the plain settings unless it names a look.
+    """
+    default = RenderRequest()
+    req = _load_toml(params_toml) if params_toml else default
+    req = _apply_overrides(req, overrides, default_color=req.color == default.color)
     _validate_request(req)
     return req
 
@@ -312,6 +395,8 @@ def _version_callback(value: bool) -> None:
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
+
+_LOOK_NAMES = "|".join(LOOKS) + "|none"
 
 app = typer.Typer(
     add_completion=False,
@@ -356,7 +441,7 @@ def render(
     zoom: str | None = typer.Option(None, "--zoom", help="Magnification factor (accepts 1e300)."),
     iterations: int | None = typer.Option(None, "--iterations", help="Maximum iterations."),
     reference_iters: int | None = typer.Option(
-        None, "--reference-iters", help="Max reference orbit iterations (0 = same as iterations)."
+        None, "--reference-iters", help="Reference orbit length (raised to --iterations if lower)."
     ),
     width: int | None = typer.Option(None, "--width", help="Image width in pixels."),
     height: int | None = typer.Option(None, "--height", help="Image height in pixels."),
@@ -390,10 +475,41 @@ def render(
     background_color: str | None = typer.Option(
         None, "--background-color", help="Background sRGB color as R,G,B (0-255)."
     ),
+    look: str | None = typer.Option(
+        None, "--look", help=f"Complete color settings: {_LOOK_NAMES} (default: {DEFAULT_LOOK}). Other color flags refine it."
+    ),
+    iteration_scale: str | None = typer.Option(
+        None, "--iteration-scale", help="linear|log|equalize"
+    ),
+    palette_filter: float | None = typer.Option(
+        None, "--palette-filter", help="Average the palette over each sample (1 = one sample)."
+    ),
+    relief: float | None = typer.Option(None, "--relief", help="Surface slope for lighting (0 = off)."),
+    relief_width: float | None = typer.Option(
+        None, "--relief-width", help="Distance over which slopes flatten, in 1080p pixels (0 = uniform)."
+    ),
+    light_azimuth: float | None = typer.Option(
+        None, "--light-azimuth", help="Light direction in degrees, counter-clockwise from the right."
+    ),
+    light_elevation: float | None = typer.Option(
+        None, "--light-elevation", help="Light height in degrees above the image."
+    ),
+    ambient: float | None = typer.Option(None, "--ambient", help="Light on slopes facing away (0-1)."),
+    specular: float | None = typer.Option(None, "--specular", help="Highlight strength."),
+    shininess: float | None = typer.Option(None, "--shininess", help="Highlight sharpness."),
+    edge_strength: float | None = typer.Option(
+        None, "--edge-strength", help="Boundary ink opacity (0-1)."
+    ),
+    edge_width: float | None = typer.Option(
+        None, "--edge-width", help="Boundary ink width in 1080p pixels."
+    ),
+    edge_color: str | None = typer.Option(
+        None, "--edge-color", help="Boundary ink sRGB color as R,G,B (0-255)."
+    ),
     output: str | None = typer.Option(None, "--output", help="Output file path."),
     format: str | None = typer.Option(None, "--format", help="png16|exr"),
     workers: int | None = typer.Option(None, "--workers", help="Worker processes (0 = all CPUs)."),
-    tile: int | None = typer.Option(None, "--tile", help="Tile edge in pixels."),
+    tile: int | None = typer.Option(None, "--tile", help="Tile edge in pixels (0 = automatic)."),
     progressive: bool | None = typer.Option(
         None, "--progressive/--no-progressive", help="Write coarse-to-fine previews."
     ),
@@ -427,6 +543,7 @@ def render(
     dump_config: bool = typer.Option(
         False, "--dump-config", help="Print the effective config as TOML and exit."
     ),
+    device: str = typer.Option("cpu", "--device", help=_DEVICE_HELP),
 ) -> None:
     """Render a fractal image from optional TOML config plus CLI overrides."""
     overrides: dict[tuple[str, str], Any] = {
@@ -463,6 +580,18 @@ def render(
         ("color", "exposure"): exposure,
         ("color", "gamma"): gamma,
         ("color", "de_octaves"): de_octaves,
+        ("color", "look"): look,
+        ("color", "iteration_scale"): iteration_scale,
+        ("color", "palette_filter"): palette_filter,
+        ("color", "relief"): relief,
+        ("color", "relief_width"): relief_width,
+        ("color", "light_azimuth"): light_azimuth,
+        ("color", "light_elevation"): light_elevation,
+        ("color", "ambient"): ambient,
+        ("color", "specular"): specular,
+        ("color", "shininess"): shininess,
+        ("color", "edge_strength"): edge_strength,
+        ("color", "edge_width"): edge_width,
     }
     if metadata:
         meta: dict[str, str] = {}
@@ -473,20 +602,13 @@ def render(
             meta[key.strip()] = value
         overrides[("output", "metadata")] = meta
     if center is not None:
-        parts = center.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            _err(f"center: expected 'RE,IM', got {center!r}", 1)
-        overrides[("view", "center_re")] = parts[0].strip()
-        overrides[("view", "center_im")] = parts[1].strip()
+        overrides[("view", "center_re")], overrides[("view", "center_im")] = _pair("center", center)
     if julia_c is not None:
-        parts = julia_c.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
-        overrides[("kernel", "c_re")] = parts[0].strip()
-        overrides[("kernel", "c_im")] = parts[1].strip()
+        overrides[("kernel", "c_re")], overrides[("kernel", "c_im")] = _pair("julia-c", julia_c)
     for label, raw, key in (
         ("interior-color", interior_color, "interior_color"),
         ("background-color", background_color, "background_color"),
+        ("edge-color", edge_color, "edge_color"),
     ):
         if raw is not None:
             parts = raw.split(",")
@@ -510,6 +632,9 @@ def render(
     from .output import write
     from .render import render as render_fn, render_progressive
 
+    if device == "gpu" and req.render.workers > 1:
+        _err("device: gpu renders in one process; leave out --workers", 1)
+    _use_device(device)
     try:
         if req.render.progressive:
             result = None
@@ -533,28 +658,12 @@ def render(
         f"({s['engine']} engine)"
     )
     typer.echo(
-        f"output: {out_path} | max iterations: {s['max_iterations']} | "
-        f"glitched pixels: {s['glitched_pixels']}"
+        f"output: {out_path} | max iterations: {s['max_iterations']}"
     )
     if s["max_iterations"] == 0:
         typer.echo(
             f"warning: all pixels are interior at iterations={req.view.iterations}; "
             f"try --iterations {2 * req.view.iterations}",
-            err=True,
-        )
-    if s["glitched_pixels"] > 0:
-        typer.echo(
-            f"warning: {s['glitched_pixels']} glitched pixel(s) were repaired by "
-            "perturbation seed orbits; consider raising --iterations or "
-            "--reference-iters",
-            err=True,
-        )
-    ref_iters = int(req.view.max_reference_iterations)
-    if ref_iters > 0 and ref_iters < req.view.iterations:
-        typer.echo(
-            f"warning: max_reference_iterations={ref_iters} is below "
-            f"iterations={req.view.iterations}; a short reference orbit can cause "
-            "perturbation glitches (and repair may fail) at deep zooms",
             err=True,
         )
 
@@ -687,6 +796,7 @@ def animate(
     height: int | None = typer.Option(None, "--height", help="Frame height."),
     aa: int | None = typer.Option(None, "--aa", help="NxN supersampling (1 = off)."),
     coloring: str | None = typer.Option(None, "--coloring", help="Coloring mode."),
+    look: str | None = typer.Option(None, "--look", help=f"Complete color settings: {_LOOK_NAMES}."),
     palette: str | None = typer.Option(None, "--palette", help="Palette name or inline spec."),
     palette_density: float | None = typer.Option(None, "--palette-density", help="Palette cycles."),
     palette_shift: float | None = typer.Option(None, "--palette-shift", help="Palette offset in turns."),
@@ -717,6 +827,7 @@ def animate(
         ("render", "aa_samples"): aa,
         ("color", "mode"): coloring,
         ("color", "palette"): palette,
+        ("color", "look"): look,
         ("color", "palette_density"): palette_density,
         ("color", "palette_shift"): palette_shift,
         ("color", "interior_mode"): interior,
@@ -726,17 +837,9 @@ def animate(
         ("view", "auto_iterations"): auto_iterations,
     }
     if center is not None:
-        parts = center.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            _err(f"center: expected 'RE,IM', got {center!r}", 1)
-        overrides[("view", "center_re")] = parts[0].strip()
-        overrides[("view", "center_im")] = parts[1].strip()
+        overrides[("view", "center_re")], overrides[("view", "center_im")] = _pair("center", center)
     if julia_c is not None:
-        parts = julia_c.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
-        overrides[("kernel", "c_re")] = parts[0].strip()
-        overrides[("kernel", "c_im")] = parts[1].strip()
+        overrides[("kernel", "c_re")], overrides[("kernel", "c_im")] = _pair("julia-c", julia_c)
     try:
         req = build_request(params_toml, overrides)
     except ConfigError as e:
@@ -748,10 +851,7 @@ def animate(
 
     center_to_pair: tuple[str, str] | None = None
     if center_to is not None:
-        parts = center_to.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            _err(f"center-to: expected 'RE,IM', got {center_to!r}", 1)
-        center_to_pair = (parts[0].strip(), parts[1].strip())
+        center_to_pair = _pair("center-to", center_to)
     center_path = None
     if center_path_file is not None:
         if not os.path.isfile(center_path_file):
@@ -989,16 +1089,11 @@ def dive(
 
     center_re, center_im = "0", "0"
     if center is not None:
-        parts = center.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            _err(f"center: expected 'RE,IM', got {center!r}", 1)
-        center_re, center_im = parts[0].strip(), parts[1].strip()
+        center_re, center_im = _pair("center", center)
     kernel = KernelConfig(formula=Formula(formula), power=power)
     if julia_c is not None:
-        parts = julia_c.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            _err(f"julia-c: expected 'RE,IM', got {julia_c!r}", 1)
-        kernel = dataclasses.replace(kernel, c_re=parts[0].strip(), c_im=parts[1].strip())
+        c_re, c_im = _pair("julia-c", julia_c)
+        kernel = dataclasses.replace(kernel, c_re=c_re, c_im=c_im)
     try:
         keyframes = find_dive_path(
             center_re, center_im, zoom_from, zoom_to,
@@ -1025,6 +1120,147 @@ def dive(
             f"zoom={k.zoom} interior={k.interior_fraction:.2f} edge={k.edge:.2f} "
             f"center=({k.center_re}, {k.center_im})"
         )
+
+
+@app.command()
+def locate(
+    center: str = typer.Option(..., "--center", help="Center RE,IM of the view to search."),
+    zoom: str = typer.Option(..., "--zoom", help="Zoom of the view to search."),
+    depth: float = typer.Option(
+        1.0, "--depth", help="Framing: 1 fills the frame with the minibrot, ~0.75 shows its ornament."
+    ),
+    max_period: int = typer.Option(200_000, "--max-period", help="Give up beyond this period."),
+    look: str = typer.Option(DEFAULT_LOOK, "--look", help=f"Look for the parameter file: {_LOOK_NAMES}."),
+    output: str | None = typer.Option(None, "--output", "-o", help="Write a render-ready TOML file."),
+) -> None:
+    """Find the minibrot hidden in a Mandelbrot view and frame it."""
+    from .locate import LocateError, find_minibrot
+
+    if not depth > 0:
+        _err(f"depth: must be > 0, got {depth}", 1)
+    center_re, center_im = _pair("center", center)
+    try:
+        mini = find_minibrot(center_re, center_im, zoom, max_period)
+        req = build_request(
+            None,
+            {
+                ("view", "center_re"): mini.center_re,
+                ("view", "center_im"): mini.center_im,
+                ("view", "zoom"): mini.zoom_for(depth),
+                # Enough for the ornament around the copy: many turns of its cycle.
+                ("view", "iterations"): max(5000, 60 * mini.period),
+                ("color", "look"): look,
+            },
+        )
+    except (LocateError, ConfigError) as e:
+        _err(f"locate: {e}", 1)
+    except ValueError as e:
+        _err(f"locate: invalid number ({e})", 1)
+    typer.echo(f"period {mini.period}, size {mini.size}")
+    typer.echo(f"--center={mini.center_re},{mini.center_im} --zoom {req.view.zoom}")
+    if output:
+        os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+        with open(output, "w") as f:
+            f.write(_dump_config_toml(req))
+        typer.echo(f"wrote {output}")
+
+
+@app.command()
+def film(
+    params_toml: str = typer.Argument(..., metavar="PARAMS_TOML", help="Final view of the film."),
+    output: str = typer.Option("film.mp4", "--output", "-o", help="Output video path (.mp4)."),
+    duration: float = typer.Option(30.0, "--duration", help="Length in seconds, hold included."),
+    fps: int = typer.Option(60, "--fps", help="Frames per second."),
+    zoom_from: str = typer.Option("0.7", "--zoom-from", help="Zoom of the first frame."),
+    looks: str | None = typer.Option(
+        None, "--looks", help=f"Comma-separated looks to pass through on the way down: {_LOOK_NAMES}."
+    ),
+    light_turn: float = typer.Option(
+        0.0, "--light-turn", help="Degrees the light travels over the film."
+    ),
+    center_from: str | None = typer.Option(
+        None, "--center-from", metavar="RE,IM", help="Center of the first frame; the camera drifts to the view."
+    ),
+    sway: float = typer.Option(
+        0.0, "--sway", help="Sway around the path, in frame heights (0 to 0.5); settles at the end."
+    ),
+    hdr: str = typer.Option("none", "--hdr", help="none, hlg or pq: 10-bit BT.2020 HEVC."),
+    ramp_in: float = typer.Option(2.0, "--ramp-in", help="Seconds to reach full speed."),
+    ramp_out: float = typer.Option(5.0, "--ramp-out", help="Seconds to come to rest."),
+    hold: float = typer.Option(2.0, "--hold", help="Seconds at rest on the final view."),
+    width: int | None = typer.Option(None, "--width", help="Frame width."),
+    height: int | None = typer.Option(None, "--height", help="Frame height."),
+    crf: int = typer.Option(16, "--crf", help="Encoder quality (lower = better)."),
+    preset: str = typer.Option("medium", "--preset", help="Encoder preset."),
+    codec: str | None = typer.Option(
+        None, "--codec", help="ffmpeg video encoder (libx264, or libx265 for HDR)."
+    ),
+    still_at: float | None = typer.Option(
+        None, "--still-at", help="Write only the frame at this many seconds, as an SDR PNG."
+    ),
+    device: str = typer.Option("cpu", "--device", help=_DEVICE_HELP),
+) -> None:
+    """Zoom from the whole set down to a view, however deep it is."""
+    from .animate import AnimationError
+    from .film import FilmSpec, render_film, render_film_frame
+    from .gpu import GpuError
+    from .output import write_png16
+
+    try:
+        req = build_request(
+            params_toml, {("render", "width"): width, ("render", "height"): height}
+        )
+        colors = tuple(
+            _with_look(req.color, name.strip()) for name in (looks.split(",") if looks else ())
+        )
+    except ConfigError as e:
+        _err(str(e), 1)
+    spec = FilmSpec(
+        duration=duration, fps=fps, zoom_from=zoom_from, ramp_in=ramp_in, ramp_out=ramp_out,
+        hold=hold, light_turn=light_turn, crf=crf, preset=preset, codec=codec, colors=colors,
+        center_from=None if center_from is None else _pair("--center-from", center_from),
+        sway=sway, hdr="none" if still_at is not None else hdr,
+    )
+    _use_device(device)
+
+    def _progress(done: int, total: int, elapsed: float) -> None:
+        if done % max(1, total // 20) == 0 or done == total:
+            left = elapsed / done * (total - done)
+            typer.echo(f"frame {done}/{total} ({elapsed:.0f}s elapsed, ~{left:.0f}s left)", err=True)
+
+    try:
+        if still_at is not None:
+            image = render_film_frame(req, spec, still_at)
+            write_png16(image, output, exposure=req.color.exposure, gamma=req.color.gamma)
+            typer.echo(f"wrote {output}")
+            return
+        summary = render_film(req, spec, output, on_frame=_progress)
+    except (AnimationError, GpuError) as e:
+        _err(f"film: {e}", 2)
+    typer.echo(
+        f"wrote {summary['output']}: {summary['frames']} frames from {summary['keyframes']} "
+        f"keyframes, {summary['octaves']:.0f} doublings, in {summary['seconds']:.0f}s"
+        + (f", up to {summary['max_cll']:.0f} nits" if "max_cll" in summary else "")
+    )
+
+
+@app.command()
+def explore(
+    params_toml: str | None = typer.Argument(
+        None, metavar="PARAMS_TOML", help="Parameter file to start from."
+    ),
+    port: int = typer.Option(8765, "--port", min=0, max=65535, help="Local port (0 = any free one)."),
+    no_open: bool = typer.Option(False, "--no-open", help="Print the address without opening a browser."),
+) -> None:
+    """Explore fractals in the browser, served from this machine only."""
+    from .explore import serve
+
+    try:
+        serve(params_toml, port, not no_open, typer.echo)
+    except ConfigError as e:
+        _err(str(e), 1)
+    except OSError as e:
+        _err(f"explore: cannot listen on port {port}: {e.strerror}", 1)
 
 
 def _indexed_path(path: str, suffix: str, multi: bool) -> str:

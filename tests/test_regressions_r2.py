@@ -95,12 +95,11 @@ def test_dive_covers_wide_range_with_small_factor():
 
 def test_dive_score_accepts_structured_all_exterior():
     # all-exterior but detailed is valid at depth
-    assert _score(0.0, 0.5, 0.0) > 0.0
+    assert _score(0.0, 0.5) > 0.0
     # all-exterior and flat is rejected
-    assert _score(0.0, 0.01, 0.0) < 0.0
+    assert _score(0.0, 0.01) < 0.0
     # mostly interior is rejected
-    assert _score(0.99, 1.0, 0.0) < 0.0
-    assert _score(0.5, 1.0, 0.01) < 0.0  # glitched
+    assert _score(0.99, 1.0) < 0.0
 
 
 def test_cardioid_shortcut_respects_small_bailout():

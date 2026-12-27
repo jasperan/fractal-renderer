@@ -134,11 +134,10 @@ def test_determinism(tmp_path):
     assert np.array_equal(r1.image, r2.image)
     assert ((r1.image >= 0.0) & (r1.image <= 1.0)).all()
     assert r1.tiles_done == r1.tiles_total == 6
-    assert set(r1.stats_summary) >= {"max_iterations", "glitched_pixels", "seconds", "engine"}
+    assert set(r1.stats_summary) >= {"max_iterations", "seconds", "engine"}
     assert r1.stats_summary["engine"] == "direct"
     assert isinstance(r1.stats_summary["max_iterations"], int)
     assert r1.stats_summary["max_iterations"] >= 1
-    assert r1.stats_summary["glitched_pixels"] == 0
     assert r1.stats_summary["seconds"] >= 0.0
 
     # PNG bytes identical for repeated writes.
@@ -305,4 +304,3 @@ def test_workers_parallel_matches_serial():
     assert r1.tiles_total == r2.tiles_total == 4
     assert np.array_equal(r1.image, r2.image)
     assert r1.stats_summary["max_iterations"] == r2.stats_summary["max_iterations"]
-    assert r1.stats_summary["glitched_pixels"] == r2.stats_summary["glitched_pixels"]

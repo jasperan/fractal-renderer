@@ -76,7 +76,6 @@ def test_golden_image(tmp_path):
     result = render(req)
     assert result.image.shape == (64, 96, 3)
     assert result.stats_summary["engine"] == "direct"
-    assert result.stats_summary["glitched_pixels"] == 0
     written = write(req, result)
     assert os.path.samefile(written, out)
 

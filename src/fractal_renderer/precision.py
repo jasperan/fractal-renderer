@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 
 import mpmath
 import numpy as np
@@ -10,6 +9,9 @@ import numpy as np
 from .config import ViewConfig
 
 mpmath.mp.dps = 50
+
+
+WIDE_ZOOM = mpmath.mpf("1e280")
 
 
 def to_mpf(v: str | float | int | mpmath.mpf) -> mpmath.mpf:
@@ -57,6 +59,16 @@ def needed_precision(zoom: str | float | mpmath.mpf) -> int:
         return 30
     digits = int(mpmath.ceil(mpmath.log10(z))) + 5
     return max(30, digits)
+
+
+def offset_unit(zoom: str | float | mpmath.mpf) -> int:
+    """Exponent of the unit pixel offsets are stored in.
+
+    0 while they fit float64 with room for their products.  Beyond that a power
+    of two that brings the view to a size near 1.
+    """
+    z = to_mpf(zoom)
+    return 0 if z <= WIDE_ZOOM else -int(mpmath.floor(mpmath.log(z, 2)))
 
 
 def pixel_coords(

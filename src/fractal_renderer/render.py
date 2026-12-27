@@ -19,8 +19,8 @@ from typing import Callable, Iterator
 import mpmath
 import numpy as np
 
-from .config import Formula, RenderRequest
-from .precision import coordinate_precision, needed_precision, to_mpf
+from .config import Formula, IterationScale, KernelConfig, RenderConfig, RenderRequest
+from .precision import coordinate_precision, offset_unit, to_mpf
 
 __all__ = [
     "RenderResult",
@@ -32,6 +32,8 @@ __all__ = [
 ]
 
 DEEP_ZOOM_THRESHOLD = 1e6  # |zoom| above this routes to the perturbation engine
+# No numerical limit: past this, one reference orbit already takes minutes.
+MAX_ZOOM = mpmath.mpf("1e10000")
 
 
 def effective_seed(cfg: "RenderConfig") -> int:
@@ -57,10 +59,10 @@ def effective_iterations(req: "RenderRequest") -> int:
     it = int(req.view.iterations)
     if not req.view.auto_iterations:
         return it
-    zoom = float(abs(to_mpf(req.view.zoom)))
+    zoom = to_mpf(req.view.zoom)
     if zoom <= DEEP_ZOOM_THRESHOLD:
         return it
-    return max(it, 500 * int(math.ceil(math.log10(zoom))))
+    return max(it, 500 * int(mpmath.ceil(mpmath.log10(zoom))))
 
 
 def _tier_dims(width: int, height: int, scale: float) -> tuple[int, int]:
@@ -82,18 +84,36 @@ def _tier_dims(width: int, height: int, scale: float) -> tuple[int, int]:
 @dataclass
 class RenderResult:
     image: np.ndarray  # (height, width, 3) float32 LINEAR RGB in [0, 1]
-    stats_summary: dict  # max_iterations, glitched_pixels, seconds, engine
+    stats_summary: dict  # max_iterations, seconds, engine
     tiles_done: int
     tiles_total: int
 
 
+def _auto_tile(cfg: RenderConfig) -> int:
+    """Tile edge for about 4 million samples (a quarter gigabyte).
+
+    Threads wait for a tile's slowest pixel, so one process wants few, large
+    tiles.  A pool balances whole tiles instead and wants many.
+    """
+    return 256 if cfg.workers > 1 else max(1, 2048 // max(1, cfg.aa_samples))
+
+
 def tile_iter(req: RenderRequest) -> Iterator[tuple[int, int, int, int]]:
     """(x0, y0, x1, y1) tile generator; edge tiles clamped. Pure; unit-testable."""
-    ts = max(1, req.render.tile_size)
+    ts = req.render.tile_size or _auto_tile(req.render)
     width, height = req.render.width, req.render.height
     for y0 in range(0, height, ts):
         for x0 in range(0, width, ts):
             yield x0, y0, min(x0 + ts, width), min(y0 + ts, height)
+
+
+def smooth_degree(kernel: KernelConfig) -> int:
+    """Base of the smooth count's logarithm, which ties its slope to ``de``.
+
+    Newton's count and distance are both defined with base 2 for any power.
+    """
+    fixed = kernel.formula in (Formula.BURNING_SHIP, Formula.NEWTON)
+    return 2 if fixed else int(kernel.power)
 
 
 def _aa_offsets(aa: int, seed: int) -> np.ndarray:
@@ -143,12 +163,15 @@ class _SampleGrid:
         self.dps = max(coordinate_precision(view), mpmath.mp.dps)
         with mpmath.workdps(self.dps):
             self.zoom = to_mpf(view.zoom)
+            if self.zoom > MAX_ZOOM:
+                raise ValueError(f"zoom {view.zoom} is beyond the supported 1e10000")
             self.center_re = to_mpf(view.center_re)
             self.center_im = to_mpf(view.center_im)
             self.half_h = mpmath.mpf(3) / (2 * self.zoom)
             self.half_w = self.half_h * self.width / self.height
             self.dx = 2 * self.half_w / self.width
             self.dy = 2 * self.half_h / self.height
+            self.unit = mpmath.ldexp(1, -offset_unit(self.zoom))
 
     def tile_coords(
         self, x0: int, x1: int, y0: int, y1: int, deltas: bool = False
@@ -156,7 +179,7 @@ class _SampleGrid:
         """float64 ``cr``/``ci`` vectors for the tile's aa-expanded sample grid.
 
         With ``deltas=True`` the values are ``pixel - center`` in complex-plane
-        units (subtraction done in mpf, then rounded to float64) — the
+        units of ``2^offset_unit(zoom)`` (subtraction done in mpf, then rounded to float64) — the
         perturbation engine's delta-c convention. Otherwise they are absolute
         coordinates (direct-engine convention).
         """
@@ -176,8 +199,8 @@ class _SampleGrid:
                 oy = mpmath.mpf(float(self.offsets[s, 1]))
                 if deltas:
                     # delta origin at pixel index 0 (center-relative)
-                    col0[s] = float(-self.half_w + ox * self.dx)
-                    row0[s] = float(self.half_h - oy * self.dy)
+                    col0[s] = float((-self.half_w + ox * self.dx) * self.unit)
+                    row0[s] = float((self.half_h - oy * self.dy) * self.unit)
                 else:
                     col0[s] = float(
                         self.center_re - self.half_w + ox * self.dx
@@ -185,8 +208,9 @@ class _SampleGrid:
                     row0[s] = float(
                         self.center_im + self.half_h - oy * self.dy
                     )
-            dxf = float(self.dx)
-            dyf = float(self.dy)
+            unit = self.unit if deltas else 1
+            dxf = float(self.dx * unit)
+            dyf = float(self.dy * unit)
         # Absolute pixel index (x0 + i): tile-local and full-image paths use
         # the identical formula, so tiling never changes a coordinate's bits.
         xidx = np.arange(x0, x1, dtype=np.float64)
@@ -205,8 +229,7 @@ class _SampleGrid:
 
 
 def _engine_for(req: RenderRequest) -> str:
-    zoom = float(to_mpf(req.view.zoom))
-    return "perturbation" if abs(zoom) > DEEP_ZOOM_THRESHOLD else "direct"
+    return "perturbation" if abs(to_mpf(req.view.zoom)) > DEEP_ZOOM_THRESHOLD else "direct"
 
 
 _GRID_FOR_FORMULA = {
@@ -217,47 +240,27 @@ _GRID_FOR_FORMULA = {
 }
 
 
-def _render_tile(
-    req: RenderRequest,
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-    orbit=None,
-) -> tuple:
-    """Render one tile; returns (x0, y0, x1, y1, image_chunk, max_iter, glitched).
-
-    Executed either in-process (workers <= 1) or in a spawned worker process.
-    ``orbit`` is an optional precomputed reference orbit (perturbation engine
-    only) shared across tiles.  Lazy imports keep numba/kernels out of
-    ``--version`` and palettes paths.
-    """
-    import numba
-
-    numba_num_threads = 1 if os.environ.get("FR_RENDER_NESTED") == "0" else None
-    if numba_num_threads is not None:
-        numba.set_num_threads(numba_num_threads)
-
-    from .coloring import colorize_tile, needed_stats
+def _iterate_region(
+    req: RenderRequest, x0: int, y0: int, x1: int, y1: int, stats_needed: set[str], orbit=None
+) -> dict[str, np.ndarray]:
+    """Iterate every sample of a pixel rectangle; returns the stats arrays."""
     from .kernels import bailout_for
 
-    aa = max(1, req.render.aa_samples)
-    tw, th = x1 - x0, y1 - y0
     engine = _engine_for(req)
     grid = _SampleGrid(req)
     cr, ci = grid.tile_coords(x0, x1, y0, y1, deltas=(engine == "perturbation"))
     n = cr.size
 
-    stats_needed = needed_stats(req.color) | {"iterations", "smooth"}
+    wanted = stats_needed | {"iterations", "smooth"}
     stats: dict[str, np.ndarray] = {"iterations": np.zeros(n, dtype=np.int32)}
-    for key in ("smooth", "stripe", "trap", "de", "interior_avg", "z_re", "z_im"):
-        if key in stats_needed:
+    for key in ("smooth", "stripe", "trap", "de", "nx", "ny", "interior_avg", "z_re", "z_im"):
+        if key in wanted:
             stats[key] = np.empty(n, dtype=np.float64)
 
     if engine == "perturbation":
         from .perturbation import perturbation_grid
 
-        stats = perturbation_grid(req, cr, ci, stats_needed, orbit=orbit)
+        stats = perturbation_grid(req, cr, ci, wanted, orbit=orbit)
     else:
         from . import kernels
 
@@ -284,15 +287,65 @@ def _render_tile(
         returned = fn(cr, ci, req.view.iterations, bailout, stats, **kw)
         if isinstance(returned, dict):
             stats = returned
+    return stats
 
+
+# Longest edge of the coarse pass that measures the iteration histogram.
+_HISTOGRAM_EDGE = 256
+
+
+def _equalize_lut(req: RenderRequest, orbit) -> np.ndarray:
+    """Measure the image's iteration histogram on a coarse grid.
+
+    The grid depends only on the view and aspect ratio, so every output size of
+    one view gets the same colors.
+    """
+    from .coloring import equalizing_lut
+
+    scale = _HISTOGRAM_EDGE / max(req.render.width, req.render.height)
+    w = max(1, round(req.render.width * scale))
+    h = max(1, round(req.render.height * scale))
+    coarse = replace(req, render=replace(req.render, width=w, height=h, aa_samples=1))
+    return equalizing_lut(_iterate_region(coarse, 0, 0, w, h, {"smooth"}, orbit)["smooth"])
+
+
+def _render_tile(
+    req: RenderRequest,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    orbit=None,
+    lut: np.ndarray | None = None,
+) -> tuple:
+    """Render one tile; returns (x0, y0, x1, y1, image_chunk, max_iter).
+
+    Executed either in-process (workers <= 1) or in a spawned worker process.
+    ``orbit`` is an optional precomputed reference orbit (perturbation engine
+    only) and ``lut`` the equalizing transfer, both shared across tiles.  Lazy
+    imports keep numba/kernels out of ``--version`` and palettes paths.
+    """
+    import numba
+
+    numba_num_threads = 1 if os.environ.get("FR_RENDER_NESTED") == "0" else None
+    if numba_num_threads is not None:
+        numba.set_num_threads(numba_num_threads)
+
+    from .coloring import colorize_tile, needed_stats
+
+    aa = max(1, req.render.aa_samples)
+    tw, th = x1 - x0, y1 - y0
+    stats = _iterate_region(req, x0, y0, x1, y1, needed_stats(req.color), orbit)
     it = stats["iterations"]
     max_iterations = int(it[it >= 0].max()) if (it >= 0).any() else 0
-    glitched = int((it == -2).sum())
 
     # Fused colorization + aa x aa box downsample (one pass, no full-size
     # float64 image).  The sample grid is (th*aa) rows x (tw*aa) cols.
-    chunk = colorize_tile(stats, req.color, tw, th, aa)
-    return x0, y0, x1, y1, chunk, max_iterations, glitched
+    degree = smooth_degree(req.kernel)
+    chunk = colorize_tile(
+        stats, req.color, tw, th, aa, power=degree, px_unit=req.render.height / 1080.0, lut=lut
+    )
+    return x0, y0, x1, y1, chunk, max_iterations
 
 
 def _worker_init() -> None:
@@ -342,43 +395,43 @@ def render(
 
         orbit = perturbation_orbit(req)
 
+    lut = None
+    if req.color.iteration_scale is IterationScale.EQUALIZE:
+        lut = _equalize_lut(req, orbit)
+
     max_iterations = 0
-    glitched_pixels = 0
     image = np.empty((req.render.height, req.render.width, 3), dtype=np.float32)
 
     if workers > 1:
         ctx = multiprocessing.get_context("spawn")
         os.environ["FR_RENDER_NESTED"] = "0"
-        tasks = [(req, x0, y0, x1, y1, orbit) for x0, y0, x1, y1 in tiles]
+        tasks = [(req, x0, y0, x1, y1, orbit, lut) for x0, y0, x1, y1 in tiles]
         done = 0
         with ProcessPoolExecutor(
             max_workers=workers, mp_context=ctx, initializer=_worker_init
         ) as ex:
-            for x0, y0, x1, y1, chunk, t_max, t_glitch in ex.map(
+            for x0, y0, x1, y1, chunk, t_max in ex.map(
                 _tile_task, tasks, chunksize=1
             ):
                 image[y0:y1, x0:x1] = chunk
                 max_iterations = max(max_iterations, t_max)
-                glitched_pixels += t_glitch
                 done += 1
                 if on_progress is not None:
                     on_progress(done, tiles_total)
     else:
         done = 0
         for x0, y0, x1, y1 in tiles:
-            _, _, _, _, chunk, t_max, t_glitch = _render_tile(
-                req, x0, y0, x1, y1, orbit=orbit
+            _, _, _, _, chunk, t_max = _render_tile(
+                req, x0, y0, x1, y1, orbit=orbit, lut=lut
             )
             image[y0:y1, x0:x1] = chunk
             max_iterations = max(max_iterations, t_max)
-            glitched_pixels += t_glitch
             done += 1
             if on_progress is not None:
                 on_progress(done, tiles_total)
 
     summary = {
         "max_iterations": max_iterations,
-        "glitched_pixels": glitched_pixels,
         "effective_iterations": effective_iterations_,
         "seconds": time.perf_counter() - start,
         "engine": _engine_for(req),
@@ -392,8 +445,7 @@ def render(
 
 
 def _tile_task(args: tuple) -> tuple:
-    req, x0, y0, x1, y1, orbit = args
-    return _render_tile(req, x0, y0, x1, y1, orbit=orbit)
+    return _render_tile(*args)
 
 
 def render_progressive(req: RenderRequest, path: str) -> Iterator[RenderResult]:

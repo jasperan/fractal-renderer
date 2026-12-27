@@ -25,6 +25,7 @@ __all__ = [
     "PaletteError",
     "Palette",
     "get_palette",
+    "mix",
     "parse_palette",
     "sample",
     "BUILTIN_PALETTES",
@@ -152,6 +153,18 @@ def sample(p: Palette, t: float) -> tuple[float, float, float]:
         return _finish(p, float(stops[i, 0]), float(stops[i, 1]), float(stops[i, 2]))
     assert p._tangents is not None
     return _hermite(p, stops[i], stops[j], p._tangents[i], p._tangents[j], width, f)
+
+
+def mix(a: Palette, b: Palette, w: float) -> Palette:
+    """Palette between ``a`` (w = 0) and ``b`` (w = 1), mixed in linear light."""
+    n = 64
+    ts = np.arange(n) / n
+    stops = np.empty((n, 4))
+    for k, t in enumerate(ts):
+        ca, cb = sample(a, float(t)), sample(b, float(t))
+        stops[k, :3] = [(1.0 - w) * x + w * y for x, y in zip(ca, cb)]
+    stops[:, 3] = ts
+    return Palette(f"mix({a.name},{b.name},{w:.4f})", stops, cyclic=True, space="linear")
 
 
 def _pchip_tangent(
@@ -611,6 +624,69 @@ _COPPER = _rgb255_stops([
     (8, 5, 4, 1.00),
 ])
 
+# Palettes for the lit looks.  Relief supplies the contrast, so these keep
+# neighbouring hues close and spend their range on one warm/cool opposition.
+_PORCELAIN = _rgb255_stops([
+    (18, 30, 72, 0.00),
+    (34, 74, 146, 0.17),
+    (96, 150, 206, 0.33),
+    (214, 226, 232, 0.47),
+    (248, 238, 214, 0.56),
+    (220, 164, 94, 0.68),
+    (142, 66, 52, 0.80),
+    (196, 122, 104, 0.89),
+    (70, 54, 92, 0.96),
+    (18, 30, 72, 1.00),
+])
+
+_VERDIGRIS = _rgb255_stops([
+    (16, 34, 38, 0.00),
+    (22, 82, 82, 0.17),
+    (74, 152, 134, 0.33),
+    (196, 216, 186, 0.47),
+    (240, 224, 188, 0.56),
+    (210, 126, 72, 0.68),
+    (118, 40, 36, 0.80),
+    (110, 146, 122, 0.89),
+    (38, 64, 64, 0.96),
+    (16, 34, 38, 1.00),
+])
+
+_GARNET = _rgb255_stops([
+    (26, 16, 40, 0.00),
+    (88, 24, 62, 0.17),
+    (182, 44, 56, 0.33),
+    (236, 116, 50, 0.47),
+    (252, 208, 128, 0.59),
+    (196, 156, 152, 0.70),
+    (84, 70, 112, 0.80),
+    (150, 140, 176, 0.89),
+    (64, 40, 70, 0.96),
+    (26, 16, 40, 1.00),
+])
+
+# Indexed by distance to the set (see the "gilded" look): bronze in the
+# crevices, bright metal on the rim, then lacquer.
+_GILT = _rgb255_stops([
+    (74, 38, 18, 0.000),
+    (150, 84, 30, 0.013),
+    (255, 206, 118, 0.045),
+    (222, 142, 56, 0.079),
+    (78, 44, 34, 0.128),
+    (22, 24, 38, 0.195),
+    (20, 32, 50, 0.340),
+    (30, 48, 70, 0.550),
+    (12, 18, 30, 0.800),
+    (12, 18, 30, 1.000),
+])
+
+_PLASTER = _rgb255_stops([
+    (226, 218, 206, 0.00),
+    (208, 204, 200, 0.35),
+    (232, 214, 192, 0.70),
+    (226, 218, 206, 1.00),
+])
+
 BUILTIN_PALETTES: dict[str, Palette] = {
     "ultra": Palette("ultra", _ULTRA, cyclic=True, space="srgb"),
     "sky": Palette("sky", _SKY, cyclic=True, space="srgb"),
@@ -620,6 +696,11 @@ BUILTIN_PALETTES: dict[str, Palette] = {
     "coral": Palette("coral", _CORAL, cyclic=True, space="srgb"),
     "kali": Palette("kali", _KALI, cyclic=True, space="srgb"),
     "viridis_like": Palette("viridis_like", _VIRIDIS_LIKE, cyclic=False, space="srgb"),
+    "porcelain": Palette("porcelain", _PORCELAIN, cyclic=True, space="srgb"),
+    "verdigris": Palette("verdigris", _VERDIGRIS, cyclic=True, space="srgb"),
+    "garnet": Palette("garnet", _GARNET, cyclic=True, space="srgb"),
+    "gilt": Palette("gilt", _GILT, cyclic=False, space="srgb"),
+    "plaster": Palette("plaster", _PLASTER, cyclic=True, space="srgb"),
     "aurora": Palette("aurora", _AURORA, cyclic=True, space="srgb"),
     "inferno": Palette("inferno", _INFERNO, cyclic=True, space="srgb"),
     "ocean": Palette("ocean", _OCEAN, cyclic=True, space="srgb"),
@@ -634,11 +715,13 @@ BUILTIN_PALETTES: dict[str, Palette] = {
 }
 
 
-def get_palette(name: str) -> Palette:
-    """Return a built-in palette by name, or parse ``name`` as an inline spec.
+def get_palette(name: str | Palette) -> Palette:
+    """Resolve a palette by built-in name or inline spec (palettes pass through).
 
     Unknown names raise :class:`PaletteError`.
     """
+    if isinstance(name, Palette):
+        return name
     palette = BUILTIN_PALETTES.get(name)
     if palette is not None:
         return palette

@@ -28,13 +28,14 @@ import math
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Callable, Iterator
+from typing import IO, Callable, Iterator
 
 import mpmath
 import numpy as np
 
-from .config import ColorConfig, RenderRequest, ViewConfig
+from .config import RenderRequest
 from .precision import coordinate_precision, to_mpf
 
 __all__ = ["AnimationSpec", "AnimationError", "frame_requests", "ease", "render_animation"]
@@ -159,7 +160,7 @@ def _digits_for_zoom(zoom) -> int:
     z = to_mpf(zoom)
     if z <= 1:
         return 30
-    return int(math.ceil(math.log10(float(z)))) + 8
+    return int(mpmath.ceil(mpmath.log10(z))) + 8
 
 
 def _path_requests(
@@ -247,6 +248,93 @@ def _frame_to_u8(
     return np.clip(np.rint(srgb * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
 
 
+@contextmanager
+def open_encoder(
+    req: RenderRequest, spec, output: str, keyframe_interval: int = 0, *,
+    input_format: str = "rgb24", hdr: str = "none", ffmpeg: str = "ffmpeg",
+    overwrite: bool = True,
+) -> Iterator[IO[bytes]]:
+    """Start ffmpeg and yield a pipe that takes raw ``input_format`` frames.
+
+    ``spec`` supplies ``fps``, ``codec``, ``preset``, ``crf`` and
+    ``pixel_format``.  Frames are sRGB, or for ``hdr`` ``"hlg"``/``"pq"`` already
+    BT.2020 with that transfer; those need libx265.  Raises
+    :class:`AnimationError` if encoding fails.
+    """
+    from .output import _makedirs
+
+    exe = shutil.which(ffmpeg)
+    if exe is None:
+        raise AnimationError("ffmpeg not found on PATH; install ffmpeg to encode videos")
+
+    width, height = req.render.width, req.render.height
+    if spec.pixel_format in ("yuv420p", "yuv422p", "yuv420p10le", "yuv422p10le") and (
+        width % 2 or height % 2
+    ):
+        raise AnimationError(
+            f"{spec.pixel_format} needs even dimensions, got {width}x{height}; "
+            "use even --width/--height or a 4:4:4 pixel format"
+        )
+
+    kf = int(keyframe_interval) or int(spec.fps)
+    # Explicit matrix + tags: HD players assume BT.709, but ffmpeg would
+    # otherwise convert RGB with the implicit BT.601 matrix, shifting hues.
+    matrix = primaries = transfer = "bt709"
+    extra: list[str] = []
+    if hdr != "none":
+        matrix, primaries = "bt2020", "bt2020"
+        transfer = {"hlg": "arib-std-b67", "pq": "smpte2084"}[hdr]
+        params = "log-level=error"
+        if hdr == "pq":
+            # A P3-D65 display, 0.0001 to 1000 nits (units of 0.00002 and 0.0001).
+            # MaxCLL is an upper bound, which the frames' rolloff guarantees;
+            # MaxFALL 0 leaves the average unstated.
+            params += (
+                ":hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)"
+                "WP(15635,16450)L(10000000,1):max-cll=1000,0"
+            )
+        extra = ["-x265-params", params, "-tag:v", "hvc1"]
+    cmd = [
+        exe,
+        "-y" if overwrite else "-n",
+        "-loglevel", "error",
+        "-f", "rawvideo",
+        "-pix_fmt", input_format,
+        "-s", f"{width}x{height}",
+        "-r", str(int(spec.fps)),
+        "-i", "-",
+        "-an",
+        "-c:v", spec.codec,
+        "-preset", spec.preset,
+        "-crf", str(int(spec.crf)),
+        "-pix_fmt", spec.pixel_format,
+        "-g", str(kf),
+        "-vf", f"scale=in_range=full:out_range=tv:out_color_matrix={matrix}",
+        "-colorspace", "bt2020nc" if matrix == "bt2020" else matrix,
+        "-color_primaries", primaries,
+        "-color_trc", transfer,
+        "-color_range", "tv",
+        *extra,
+        "-movflags", "+faststart",
+        output,
+    ]
+    _makedirs(output)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        yield proc.stdin
+    except BrokenPipeError:
+        pass  # ffmpeg died; its exit status below says so
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        code = proc.wait()
+    if code != 0:
+        raise AnimationError(f"ffmpeg exited with status {code} while encoding {output}")
+
+
 def render_animation(
     req: RenderRequest,
     spec: AnimationSpec,
@@ -261,21 +349,7 @@ def render_animation(
     Returns a summary dict (frames, seconds, fps, size, engine, ...).
     ``on_frame(done, total, seconds_elapsed)`` is called after each frame.
     """
-    from .output import _makedirs
     from .render import effective_iterations, render
-
-    exe = shutil.which(ffmpeg)
-    if exe is None:
-        raise AnimationError("ffmpeg not found on PATH; install ffmpeg to encode videos")
-
-    width, height = req.render.width, req.render.height
-    if spec.pixel_format in ("yuv420p", "yuv422p", "yuv420p10le", "yuv422p10le") and (
-        width % 2 or height % 2
-    ):
-        raise AnimationError(
-            f"{spec.pixel_format} needs even dimensions, got {width}x{height}; "
-            "use even --width/--height or a 4:4:4 pixel format"
-        )
 
     frames = list(frame_requests(req, spec))
     total = len(frames)
@@ -306,62 +380,24 @@ def render_animation(
 
         orbit = perturbation_orbit(frames[0])
 
-    kf = int(spec.keyframe_interval) or int(spec.fps)
-    cmd = [
-        exe,
-        "-y" if overwrite else "-n",
-        "-loglevel", "error",
-        "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
-        "-s", f"{width}x{height}",
-        "-r", str(int(spec.fps)),
-        "-i", "-",
-        "-an",
-        "-c:v", spec.codec,
-        "-preset", spec.preset,
-        "-crf", str(int(spec.crf)),
-        "-pix_fmt", spec.pixel_format,
-        "-g", str(kf),
-        # Explicit BT.709 matrix + tags: HD players assume BT.709, but ffmpeg
-        # would otherwise convert rgb24->yuv420p with the implicit BT.601
-        # matrix, shifting hues.
-        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
-        "-colorspace", "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc", "bt709",
-        "-color_range", "tv",
-        "-movflags", "+faststart",
-        output,
-    ]
-    _makedirs(output)
     start = time.perf_counter()
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    assert proc.stdin is not None
     engine = _engine_for(frames[0])
     exposure = float(req.color.exposure)
     gamma = float(req.color.gamma)
-    try:
+    with open_encoder(
+        req, spec, output, spec.keyframe_interval, ffmpeg=ffmpeg, overwrite=overwrite
+    ) as sink:
         for idx, frame in enumerate(frames):
             result = render(frame, orbit=orbit)
-            proc.stdin.write(
-                _frame_to_u8(result.image, exposure=exposure, gamma=gamma).tobytes()
-            )
+            sink.write(_frame_to_u8(result.image, exposure=exposure, gamma=gamma).tobytes())
             if on_frame is not None:
                 on_frame(idx + 1, total, time.perf_counter() - start)
-    except BaseException:
-        proc.stdin.close()
-        proc.wait()
-        raise
-    proc.stdin.close()
-    code = proc.wait()
-    if code != 0:
-        raise AnimationError(f"ffmpeg exited with status {code} while encoding {output}")
     return {
         "frames": total,
         "fps": int(spec.fps),
         "duration": total / int(spec.fps),
-        "width": width,
-        "height": height,
+        "width": req.render.width,
+        "height": req.render.height,
         "seconds": time.perf_counter() - start,
         "engine": engine,
         "output": output,

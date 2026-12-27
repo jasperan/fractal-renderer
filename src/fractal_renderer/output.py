@@ -22,7 +22,7 @@ from .config import OutputFormat, RenderRequest
 if TYPE_CHECKING:  # pragma: no cover
     from .render import RenderResult
 
-__all__ = ["OutputError", "write_png16", "write_exr", "write", "encode_png16"]
+__all__ = ["OutputError", "png16_bytes", "write_png16", "write_exr", "write", "encode_png16"]
 
 
 class OutputError(RuntimeError):
@@ -81,7 +81,6 @@ def encode_png16(rgb16: np.ndarray, metadata: dict[str, str] | None = None) -> b
 
 def _linear_to_srgb(image: np.ndarray) -> np.ndarray:
     """Vectorized IEC 61966-2-1 opto-electronic transfer (matches coloring)."""
-    from .coloring import linear_to_srgb
 
     lin = np.asarray(image, dtype=np.float64)
     srgb = np.empty_like(lin)
@@ -116,15 +115,14 @@ def _dither_offset(h: int, w: int) -> np.ndarray:
     return ((u1 + u2) - 1.0)[:, :, None]  # [-1, 1] LSB
 
 
-def write_png16(
+def png16_bytes(
     image: np.ndarray,
-    path: str,
     metadata: dict[str, str] | None = None,
     *,
     exposure: float = 1.0,
     gamma: float = 1.0,
-) -> None:
-    """Write a linear float32 RGB image in [0, 1] as a 16-bit sRGB PNG.
+) -> bytes:
+    """Encode a linear float32 RGB image in [0, 1] as a 16-bit sRGB PNG.
 
     Tone pipeline: ``linear *= exposure`` -> clamp to ``[0, 1]`` -> optional
     gamma curve ``linear ** (1 / gamma)`` (gamma > 1 brightens midtones,
@@ -148,7 +146,19 @@ def write_png16(
     h, w = srgb.shape[:2]
     dithered = srgb * 65535.0 + _dither_offset(h, w)
     quant = np.clip(np.rint(dithered), 0.0, 65535.0).astype(np.uint16)
-    data = encode_png16(quant, metadata)
+    return encode_png16(quant, metadata)
+
+
+def write_png16(
+    image: np.ndarray,
+    path: str,
+    metadata: dict[str, str] | None = None,
+    *,
+    exposure: float = 1.0,
+    gamma: float = 1.0,
+) -> None:
+    """Write :func:`png16_bytes` of ``image`` to ``path``."""
+    data = png16_bytes(image, metadata, exposure=exposure, gamma=gamma)
     _makedirs(path)
     with open(path, "wb") as f:
         f.write(data)

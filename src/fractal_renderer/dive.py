@@ -11,7 +11,6 @@ strings) suitable for :class:`fractal_renderer.animate.AnimationSpec.center_path
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import mpmath
@@ -56,8 +55,8 @@ def _evaluate_probe(
     width: int,
     height: int,
     iterations: int,
-) -> tuple[float, float, float]:
-    """Render a tiny probe with ``kernel``; return (interior, edge, glitched)."""
+) -> tuple[float, float]:
+    """Render a tiny probe with ``kernel``; return (interior, edge)."""
     from .perturbation import perturbation_grid, perturbation_orbit
     from .render import _SampleGrid, _GRID_FOR_FORMULA
 
@@ -74,7 +73,7 @@ def _evaluate_probe(
         render=RenderConfig(width=width, height=height, aa_samples=1),
     )
     grid = _SampleGrid(req)
-    if abs(float(to_mpf(zoom))) > 1e6:
+    if abs(to_mpf(zoom)) > 1e6:
         cr, ci = grid.tile_coords(0, width, 0, height, deltas=True)
         stats = perturbation_grid(
             req, cr, ci, {"iterations", "smooth"}, orbit=perturbation_orbit(req)
@@ -102,19 +101,16 @@ def _evaluate_probe(
         fn(cr, ci, iterations, kernels.bailout_for(kernel, None), stats, **kw)
     it = stats["iterations"]
     interior, edge = structure_metrics(it, height, width)
-    glitched = float((it == -2).mean())
-    return interior, edge, glitched
+    return interior, edge
 
 
-def _score(interior: float, edge: float, glitched: float) -> float:
+def _score(interior: float, edge: float) -> float:
     """Structure score: rich detail balanced between interior and exterior.
 
     Deep views can be legitimately all-exterior (filaments over the escape
     region, interior == 0), so a low interior fraction is accepted when the
     edge energy is substantial; only a featureless frame is rejected.
     """
-    if glitched > 0.0:
-        return -1.0
     if interior > 0.97:
         return -1.0
     if interior < 0.03:
@@ -158,18 +154,18 @@ def find_dive_path(
         z0, z1 = z1, z0
     if not (factor > 1.0):
         raise ValueError(f"factor must be > 1, got {factor}")
-    digits = max(50, int(math.ceil(math.log10(max(float(z1), 1.0)))) + 20)
+    digits = max(50, int(mpmath.ceil(mpmath.log10(max(z1, 1)))) + 20)
     aspect = probe_width / probe_height
     # Cover the whole range: levels needed at this factor, with headroom for
     # the final partial step.  (Was a fixed cap of 40, which silently stopped
     # short for wide ranges with small factors.)
-    needed_levels = int(math.ceil(math.log(max(float(z1) / float(z0), 1.0)) / math.log(factor))) + 2
+    needed_levels = int(mpmath.ceil(mpmath.log(max(z1 / z0, 1), factor))) + 2
     max_levels = max(max_levels, needed_levels)
 
     def _probe_iters_for(zoom_val) -> int:
         # At depth an orbit needs ~500 iterations per decade to resolve; a
         # fixed 4000 budget turns cutoff artifacts into fake "structure".
-        dec = max(1, int(math.ceil(math.log10(max(float(zoom_val), 1.0)))))
+        dec = max(1, int(mpmath.ceil(mpmath.log10(max(zoom_val, 1)))))
         return max(int(probe_iterations), 500 * dec)
 
     with mpmath.workdps(digits):
@@ -179,7 +175,7 @@ def find_dive_path(
         keyframes: list[DiveKeyframe] = []
 
         # Probe the start itself for its metrics.
-        i0, e0, g0 = _evaluate_probe(
+        i0, e0 = _evaluate_probe(
             kernel,
             mpmath.nstr(cre, digits - 2),
             mpmath.nstr(cim, digits - 2),
@@ -214,11 +210,11 @@ def find_dive_path(
                     cre_s = mpmath.nstr(ncre, digits - 2)
                     cim_s = mpmath.nstr(ncim, digits - 2)
                     zoom_s = mpmath.nstr(next_zoom, 20)
-                    interior, edge, glitched = _evaluate_probe(
+                    interior, edge = _evaluate_probe(
                         kernel, cre_s, cim_s, zoom_s, probe_width, probe_height,
                         _probe_iters_for(next_zoom),
                     )
-                    s = _score(interior, edge, glitched)
+                    s = _score(interior, edge)
                     if best is None or s > best[0]:
                         best = (s, ncre, ncim, interior, edge)
             if best is not None and best[0] > 0.0:

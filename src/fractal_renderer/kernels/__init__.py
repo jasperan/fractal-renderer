@@ -12,7 +12,7 @@ preallocated arrays (plan §2.4).  ``cr``/``ci`` may be either
 The ``stats`` mapping always receives ``"iterations"`` (int32) and ``"smooth"``
 (float64) — missing entries are allocated and stored back in the mapping.
 Extra keys (``"stripe"``, ``"trap"``, ``"de"``, ``"interior_avg"``,
-``"z_re"``, ``"z_im"``) are filled only when present.
+``"z_re"``, ``"z_im"``, ``"nx"``, ``"ny"``) are filled only when present.
 
 All formulas share one compiled numba core (:func:`_grid_core`) so the four
 grid entry points do not each pay a separate compile.
@@ -25,8 +25,11 @@ Conventions (matched to ``coloring.py``):
 * ``stripe``: ``0.5 + 0.5 * mean(sin(freq*arg(z) + width*log|z|))`` over the
   escaped orbit points ``z_1 .. z_n`` (zeros counted as 0 contribution);
 * ``trap``: minimum orbit-trap distance over ``z_0 .. z_n``;
-* ``de``: ``|z| * log|z| / |dz| / pixel_scale`` with ``dz`` propagated along
-  the orbit (Newton uses its final Newton step length);
+* ``de``: ``|z| * log|z| / |grad |z||`` in pixels, with the derivative with
+  respect to the pixel position propagated along the orbit (for Newton, the
+  equivalent built from the step length, see :func:`_newton_grad_nb`);
+* ``nx``/``ny``: unit direction of steepest escape (away from the set), the
+  horizontal part of the surface normal used for relief lighting;
 * ``interior_avg``: fractional part of the mean real part of the interior
   orbit, in ``[0, 1)``; NaN when not interior or not requested.
 """
@@ -39,8 +42,9 @@ from typing import Protocol
 import numba
 import numpy as np
 
+from .. import gpu
 from ..coloring import PixelStats
-from ..config import ColorConfig, ColorMode, Formula, KernelConfig
+from ..config import ColorConfig, Formula, KernelConfig
 
 __all__ = [
     "Kernel",
@@ -59,6 +63,9 @@ _F_BURNING_SHIP = 2
 _F_NEWTON = 3
 
 _NEWTON_EPS = 1e-12
+# The smooth Newton count is read off the first step below this size.  Later
+# steps are shorter than float64 can resolve and carry only rounding noise.
+_NEWTON_SMOOTH_STEP = 1e-4
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +88,17 @@ def _smooth_nb(n, zr, zi, bailout, power):
         return float("nan")
     p = power if power >= 2 else 2
     return n + 1.0 - math.log(math.log(r) / math.log(bailout)) / math.log(p)
+
+
+@numba.njit(cache=True, inline="always")
+def _newton_smooth_nb(n, step):
+    """Continuous Newton count from the first step below the smooth threshold.
+
+    Steps shrink quadratically, so ``log(step)`` doubles per iteration and the
+    fraction is log-log, exactly as for escape time.
+    """
+    ratio = math.log(max(step, 1e-300)) / math.log(_NEWTON_SMOOTH_STEP)
+    return n + 1.0 - math.log(ratio) / math.log(2.0)
 
 
 @numba.njit(cache=True, inline="always")
@@ -108,16 +126,50 @@ def _trap_dist_nb(zr, zi, size, shape):
 
 
 @numba.njit(cache=True, inline="always")
-def _de_nb(zr, zi, dzr, dzi, pixel_scale):
-    r = math.hypot(zr, zi)
-    dz = math.hypot(dzr, dzi)
-    if dz == 0.0 or not math.isfinite(r) or not math.isfinite(dz):
-        return math.inf
-    if r <= 1.0:
-        return math.inf
-    if pixel_scale <= 0.0 or not math.isfinite(pixel_scale):
-        return math.inf
-    return r * math.log(r) / dz / pixel_scale
+def _de_normal_nb(r, gx, gy):
+    """Exterior distance estimate and surface normal from ``grad |z|``.
+
+    ``r = |z|`` and ``(gx, gy)`` its gradient per pixel (real and imaginary
+    axis).  Returns ``(de, ux, uy)``: the distance in pixels,
+    ``|z| log|z| / |grad|``, and the unit direction pointing away from the set.
+    """
+    g = math.hypot(gx, gy)
+    if g == 0.0 or r <= 1.0 or not (math.isfinite(r) and math.isfinite(g)):
+        return math.inf, 0.0, 0.0
+    return r * math.log(r) / g, gx / g, gy / g
+
+
+@numba.njit(cache=True, inline="always")
+def _newton_grad_nb(zr, zi, qr, qi, dzr, dzi, p):
+    """Advance ``dz/dpixel`` through one Newton step; also ``de`` and normal.
+
+    ``z`` is the iterate before the step and ``q`` the step.  The map's
+    derivative is ``N' = (1 - 1/p) (1 - z^-p)`` and the step's is ``1 - N'``.
+    The returned distance satisfies ``|grad smooth| = 1 / (ln 2 * de)``, the
+    same contract as for escape time.
+    """
+    wr = 1.0
+    wi = 0.0
+    for _ in range(p):
+        wr, wi = wr * zr - wi * zi, wr * zi + wi * zr
+    w2 = wr * wr + wi * wi
+    k = 1.0 - 1.0 / p
+    nr = k * (1.0 - wr / w2) if w2 > 0.0 else math.inf
+    ni = k * wi / w2 if w2 > 0.0 else 0.0
+    sr = (1.0 - nr) * dzr + ni * dzi
+    si = (1.0 - nr) * dzi - ni * dzr
+    s = math.hypot(qr, qi)
+    # Counts fall as the step shrinks, so "away from the set" is -grad |q|.
+    gx = -(qr * sr + qi * si) / s if s > 0.0 else 0.0
+    gy = -(qi * sr - qr * si) / s if s > 0.0 else 0.0
+    g = math.hypot(gx, gy)
+    if g > 0.0 and math.isfinite(g) and s < 1.0:
+        de, ux, uy = -s * math.log(s) / g, gx / g, gy / g
+    elif g == 0.0:
+        de, ux, uy = math.inf, 0.0, 0.0
+    else:
+        de, ux, uy = 0.0, 0.0, 0.0
+    return nr * dzr - ni * dzi, nr * dzi + ni * dzr, de, ux, uy
 
 
 # Periodicity detection (Brent's algorithm): an interior orbit eventually
@@ -182,30 +234,44 @@ def _stripe_term_nb(zr, zi, freq, width):
     return math.sin(freq * math.atan2(zi, zr) + width * math.log(r))
 
 
-# Stripe average is computed over a sliding window of the most recent orbit
-# points (classic "stripe average coloring" convention).  The window length
-# grows to _STRIPE_WINDOW as the orbit lengthens; averaging the whole orbit
-# instead would wash the stripes out to a flat 0.5 by cancellation.
+# Stripe average covers the last _STRIPE_WINDOW orbit points; averaging the
+# whole orbit would cancel out to a flat 0.5.  The ring keeps one point more so
+# the window can slide continuously between iteration counts.
 _STRIPE_WINDOW = 32
-
-
-@numba.njit(cache=True, inline="always")
-def _stripe_mean_nb(ring, pos, count, freq, width, zr, zi, cap):
-    """Fold one orbit point into the ring buffer and return the window mean."""
-    ring[pos] = _stripe_term_nb(zr, zi, freq, width)
-    pos = pos + 1
-    if pos >= cap:
-        pos = 0
-    if count < cap:
-        count += 1
-    total = 0.0
-    for k in range(count):
-        total += ring[k]
-    return pos, count, total / count
+_STRIPE_RING = _STRIPE_WINDOW + 1
 
 
 @numba.njit(cache=True)
-def _iterate_point(
+def _stripe_finish_nb(ring, count, freq, width, tail, power):
+    """Windowed stripe mean in [0, 1], continuous across iteration bands.
+
+    ``ring`` holds the last orbit points, ``count`` the number ever written and
+    ``tail`` is ``smooth - n``.  A pixel that only just escaped weighs its last
+    point fully; one about to escape a step earlier drops it, which is the
+    value its neighbour in the next band has.
+    """
+    if count == 0:
+        return 0.5
+    have = min(count, _STRIPE_RING)
+    total = 0.0
+    for k in range(have):
+        total += _stripe_term_nb(ring[k, 0], ring[k, 1], freq, width)
+    if have == 1:
+        return 0.5 + 0.5 * total
+    k = (count - 1) % _STRIPE_RING
+    without_last = (total - _stripe_term_nb(ring[k, 0], ring[k, 1], freq, width)) / (have - 1)
+    if have == _STRIPE_RING:
+        k = count % _STRIPE_RING
+        total -= _stripe_term_nb(ring[k, 0], ring[k, 1], freq, width)
+        have -= 1
+    w = tail - math.log(2.0) / math.log(max(power, 2))
+    w = min(1.0, max(0.0, w)) if w == w else 1.0
+    return 0.5 + 0.5 * (without_last + (total / have - without_last) * w)
+
+
+@numba.njit(cache=True)
+def _iterate_point_ring(
+    ring,
     formula,
     x,
     y,
@@ -227,16 +293,16 @@ def _iterate_point(
     power,
     newton_root,
 ):
-    """Iterate one point; return (iterations, smooth, zr, zi, stripe, trap, de, iavg)."""
+    """Iterate one point.  ``ring`` is scratch for the stripe window.
+
+    Returns (iterations, smooth, zr, zi, stripe, trap, de, iavg, nx, ny).
+    No allocation in here: the GPU backend compiles it as is.
+    """
     nan = float("nan")
     trap_min = math.inf
     # Interior shading statistic: mean orbit radius |z| over the interior
     # orbit, normalized by 2 into [0, 1] (smooth field, no wrap discontinuity).
     sum_abs = 0.0
-    stripe_ring = np.empty(_STRIPE_WINDOW, dtype=np.float64)
-    stripe_pos = 0
-    stripe_len = 0
-    stripe_mean = 0.0
 
     # ---------------- Newton ----------------
     if formula == 3:
@@ -249,6 +315,12 @@ def _iterate_point(
             trap_min = _trap_dist_nb(zr, zi, trap_size, trap_shape)
         converged = 0
         step = math.inf
+        sm = nan
+        de = nan
+        ux = nan
+        uy = nan
+        dzr = pixel_scale
+        dzi = 0.0
         n = 0
         while n < max_iter:
             n += 1
@@ -273,13 +345,16 @@ def _iterate_point(
             qr = (fr * dr + fi * di) / d2
             qi = (fi * dr - fr * di) / d2
             step = math.hypot(qr, qi)
+            if sm != sm:
+                if has_de:
+                    dzr, dzi, de, ux, uy = _newton_grad_nb(zr, zi, qr, qi, dzr, dzi, p)
+                if step < _NEWTON_SMOOTH_STEP:
+                    sm = _newton_smooth_nb(n, step)
             zr -= qr
             zi -= qi
             if has_stripe:
-                stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
-                    stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
-                    zr, zi, _STRIPE_WINDOW,
-                )
+                ring[(n - 1) % _STRIPE_RING, 0] = zr
+                ring[(n - 1) % _STRIPE_RING, 1] = zi
             if has_trap:
                 td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
                 if td < trap_min:
@@ -302,12 +377,6 @@ def _iterate_point(
                 all_basins = False
                 target = (newton_root % p + p) % p
             if all_basins or k_root == target:
-                # Continuous convergence measure: the Newton step shrinks
-                # quadratically, so -log2(step) grows linearly with n; adding
-                # it to n keeps smooth bands continuous inside each basin
-                # instead of collapsing to flat integer bands.
-                s_eff = step if step > 0.0 else _NEWTON_EPS
-                sm = n - math.log(s_eff / _NEWTON_EPS) / math.log(2.0)
                 if all_basins:
                     # Each basin shifts the palette by 1/p cycle so all p
                     # basins get distinct, evenly spaced hues at density 1.
@@ -315,15 +384,11 @@ def _iterate_point(
                 zre = zr if has_zre else nan
                 zim = zi if has_zim else nan
                 if has_stripe:
-                    st = 0.5 + 0.5 * stripe_mean if stripe_len > 0 else 0.5
+                    st = _stripe_finish_nb(ring, n, stripe_freq, stripe_width, 2.0, 2)
                 else:
                     st = nan
                 tr = trap_min if has_trap else nan
-                # Newton has no exterior distance estimate (convergence step
-                # is ~1e-12 px); report NaN so DE coloring falls back to
-                # smooth iteration shading.
-                de = nan
-                return n, sm, zre, zim, st, tr, de, nan
+                return n, sm, zre, zim, st, tr, de, nan, ux, uy
         # interior (wrong basin, non-convergent, or pole)
         zre = nan
         zim = nan
@@ -336,7 +401,7 @@ def _iterate_point(
             iavg = sum_abs / (steps * 2.0)
         else:
             iavg = nan
-        return -1, nan, zre, zim, st, tr, nan, iavg
+        return -1, nan, zre, zim, st, tr, nan, iavg, nan, nan
 
     # ---------------- Mandelbrot / Julia / Burning Ship ----------------
     if formula == 0:
@@ -383,11 +448,15 @@ def _iterate_point(
         if q * (q + (cr_ - 0.25)) < 0.25 * ci_ * ci_ or (
             (cr_ + 1.0) * (cr_ + 1.0) + ci_ * ci_ < 0.0625
         ):
-            return -1, nan, nan, nan, nan, nan, nan, nan
+            return -1, nan, nan, nan, nan, nan, nan, nan, nan, nan
 
     escaped = 0
     n = 0
-    p_eff = power if power >= 1 else 1
+    ezr = 0.0
+    ezi = 0.0
+    # d/dz_0 (Julia) has no "+ 1" per step; d/dc does.
+    inject = 0.0 if formula == 1 else 1.0
+    p_eff = 2 if formula == 2 else max(power, 1)
     # Brent periodicity state: tr/ti holds the tortoise at the last power of 2.
     tort_r = 0.0
     tort_i = 0.0
@@ -400,24 +469,20 @@ def _iterate_point(
             u = abs(zr)
             v = abs(zi)
             if has_de:
-                sx = 1.0 if zr >= 0.0 else -1.0
-                sy = 1.0 if zi >= 0.0 else -1.0
-                a = 2.0 * u * sx
-                b = -2.0 * v * sy
-                cj = 2.0 * v * sx
-                d = 2.0 * u * sy
-                ndzr = a * dzr + b * dzi + 1.0
-                ndzi = cj * dzr + d * dzi
-                dzr = ndzr
-                dzi = ndzi
+                # Not holomorphic: (dzr, dzi) is d z / d Re c and (ezr, ezi)
+                # is d z / d Im c.
+                a = 2.0 * zr
+                b = -2.0 * zi
+                cj = 2.0 * v * (1.0 if zr >= 0.0 else -1.0)
+                d = 2.0 * u * (1.0 if zi >= 0.0 else -1.0)
+                dzr, dzi = a * dzr + b * dzi + 1.0, cj * dzr + d * dzi
+                ezr, ezi = a * ezr + b * ezi, cj * ezr + d * ezi + 1.0
             zr = u * u - v * v + cr_
             zi = 2.0 * u * v + ci_
             r2 = zr * zr + zi * zi
             if has_stripe:
-                stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
-                    stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
-                    zr, zi, _STRIPE_WINDOW,
-                )
+                ring[(n - 1) % _STRIPE_RING, 0] = zr
+                ring[(n - 1) % _STRIPE_RING, 1] = zi
             if has_trap:
                 td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
                 if td < trap_min:
@@ -449,7 +514,7 @@ def _iterate_point(
                 wzr = zr * zr - zi * zi
                 wzi = 2.0 * zr * zi
                 if has_de:
-                    ndzr = 2.0 * (zr * dzr - zi * dzi) + 1.0
+                    ndzr = 2.0 * (zr * dzr - zi * dzi) + inject
                     ndzi = 2.0 * (zr * dzi + zi * dzr)
                     dzr = ndzr
                     dzi = ndzi
@@ -469,7 +534,7 @@ def _iterate_point(
                 if has_de:
                     dr = p * pr
                     di = p * pi
-                    ndzr = dr * dzr - di * dzi + 1.0
+                    ndzr = dr * dzr - di * dzi + inject
                     ndzi = dr * dzi + di * dzr
                     dzr = ndzr
                     dzi = ndzi
@@ -477,10 +542,8 @@ def _iterate_point(
             zi = wzi + ci_
             r2 = zr * zr + zi * zi
             if has_stripe:
-                stripe_pos, stripe_len, stripe_mean = _stripe_mean_nb(
-                    stripe_ring, stripe_pos, stripe_len, stripe_freq, stripe_width,
-                    zr, zi, _STRIPE_WINDOW,
-                )
+                ring[(n - 1) % _STRIPE_RING, 0] = zr
+                ring[(n - 1) % _STRIPE_RING, 1] = zi
             if has_trap:
                 td = _trap_dist_nb(zr, zi, trap_size, trap_shape)
                 if td < trap_min:
@@ -508,15 +571,23 @@ def _iterate_point(
         zre = zr if has_zre else nan
         zim = zi if has_zim else nan
         if has_stripe:
-            st = 0.5 + 0.5 * stripe_mean if stripe_len > 0 else 0.5
+            st = _stripe_finish_nb(
+                ring, n, stripe_freq, stripe_width, sm - n, p_eff
+            )
         else:
             st = nan
         tr = trap_min if has_trap else nan
+        de = ux = uy = nan
         if has_de:
-            de = _de_nb(zr, zi, dzr, dzi, pixel_scale)
-        else:
-            de = nan
-        return n, sm, zre, zim, st, tr, de, nan
+            r = math.hypot(zr, zi)
+            if formula == 2:
+                gx = (zr * dzr + zi * dzi) / r
+                gy = (zr * ezr + zi * ezi) / r
+            else:
+                gx = (zr * dzr + zi * dzi) / r
+                gy = (zi * dzr - zr * dzi) / r
+            de, ux, uy = _de_normal_nb(r, gx * pixel_scale, gy * pixel_scale)
+        return n, sm, zre, zim, st, tr, de, nan, ux, uy
 
     # interior
     st = nan
@@ -558,87 +629,72 @@ def _iterate_point(
         iavg = total / (max_iter * 2.0)
     else:
         iavg = nan
-    return -1, nan, nan, nan, st, tr, nan, iavg
+    return -1, nan, nan, nan, st, tr, nan, iavg, nan, nan
+
+
+def _iterate_point(*args):
+    return _iterate_point_ring(np.empty((_STRIPE_RING, 2)), *args)
+
+
+@numba.njit(cache=True)
+def _grid_pixel(
+    i, ring,
+    formula, cr, ci, max_iter, bailout,
+    it, smooth, stripe, trap, de, iavg, zre, zim, nx, ny,
+    has_stripe, has_trap, has_de, has_iavg, has_zre, has_zim,
+    stripe_freq, stripe_width, trap_shape, trap_size, pixel_scale,
+    c_re, c_im, power, newton_root, cart_w,
+):
+    """Iterate grid point ``i`` and store the statistics that have an array."""
+    if cart_w == 0:
+        x = cr[i]
+        y = ci[i]
+    else:
+        x = cr[i % cart_w]
+        y = ci[i // cart_w]
+    res = _iterate_point_ring(
+        ring, formula, x, y, max_iter, bailout,
+        has_stripe, has_trap, has_de, has_iavg, has_zre, has_zim,
+        stripe_freq, stripe_width, trap_shape, trap_size, pixel_scale,
+        c_re, c_im, power, newton_root,
+    )
+    it[i] = res[0]
+    smooth[i] = res[1]
+    if has_zre:
+        zre[i] = res[2]
+    if has_zim:
+        zim[i] = res[3]
+    if has_stripe:
+        stripe[i] = res[4]
+    if has_trap:
+        trap[i] = res[5]
+    if de.size:
+        de[i] = res[6]
+    if has_iavg:
+        iavg[i] = res[7]
+    if nx.size:
+        nx[i] = res[8]
+        ny[i] = res[9]
 
 
 @numba.njit(parallel=True, cache=True)
 def _grid_core(
-    formula,
-    cr,
-    ci,
-    max_iter,
-    bailout,
-    it,
-    smooth,
-    stripe,
-    trap,
-    de,
-    iavg,
-    zre,
-    zim,
-    has_stripe,
-    has_trap,
-    has_de,
-    has_iavg,
-    has_zre,
-    has_zim,
-    stripe_freq,
-    stripe_width,
-    trap_shape,
-    trap_size,
-    pixel_scale,
-    c_re,
-    c_im,
-    power,
-    newton_root,
-    cart_w,
-    n,
+    formula, cr, ci, max_iter, bailout,
+    it, smooth, stripe, trap, de, iavg, zre, zim, nx, ny,
+    has_stripe, has_trap, has_de, has_iavg, has_zre, has_zim,
+    stripe_freq, stripe_width, trap_shape, trap_size, pixel_scale,
+    c_re, c_im, power, newton_root, cart_w,
 ):
-    # One formula per compile: specialize the branch on the formula value via
-    # numba.literal_unroll so each grid entry compiles only its own loop.
-    for i in numba.prange(n):
-        if cart_w == 0:
-            x = cr[i]
-            y = ci[i]
-        else:
-            x = cr[i % cart_w]
-            y = ci[i // cart_w]
-        res = _iterate_point(
-            formula,
-            x,
-            y,
-            max_iter,
-            bailout,
-            has_stripe,
-            has_trap,
-            has_de,
-            has_iavg,
-            has_zre,
-            has_zim,
-            stripe_freq,
-            stripe_width,
-            trap_shape,
-            trap_size,
-            pixel_scale,
-            c_re,
-            c_im,
-            power,
-            newton_root,
+    for i in numba.prange(it.size):
+        ring = np.empty((_STRIPE_RING if has_stripe else 0, 2))
+        _grid_pixel(
+            i, ring,
+            formula, cr, ci, max_iter, bailout,
+            it, smooth, stripe, trap, de, iavg, zre, zim, nx, ny,
+            has_stripe, has_trap, has_de, has_iavg, has_zre, has_zim,
+            stripe_freq, stripe_width, trap_shape, trap_size, pixel_scale,
+            c_re, c_im, power, newton_root, cart_w,
         )
-        it[i] = res[0]
-        smooth[i] = res[1]
-        if has_zre:
-            zre[i] = res[2]
-        if has_zim:
-            zim[i] = res[3]
-        if has_stripe:
-            stripe[i] = res[4]
-        if has_trap:
-            trap[i] = res[5]
-        if has_de:
-            de[i] = res[6]
-        if has_iavg:
-            iavg[i] = res[7]
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +747,8 @@ def _prepare_stats(stats: dict, n: int):
     iavg, has_iavg = opt("interior_avg")
     zre, has_zre = opt("z_re")
     zim, has_zim = opt("z_im")
+    nx, has_nx = opt("nx")
+    ny, _ = opt("ny")
     return (
         it,
         smooth,
@@ -700,9 +758,11 @@ def _prepare_stats(stats: dict, n: int):
         iavg,
         zre,
         zim,
+        nx,
+        ny,
         has_stripe,
         has_trap,
-        has_de,
+        has_de or has_nx,
         has_iavg,
         has_zre,
         has_zim,
@@ -745,6 +805,8 @@ def _run_grid(
         iavg,
         zre,
         zim,
+        nx,
+        ny,
         has_stripe,
         has_trap,
         has_de,
@@ -752,7 +814,7 @@ def _run_grid(
         has_zre,
         has_zim,
     ) = _prepare_stats(stats, n)
-    _grid_core(
+    args = (
         formula_code,
         cr_a,
         ci_a,
@@ -766,6 +828,8 @@ def _run_grid(
         iavg,
         zre,
         zim,
+        nx,
+        ny,
         has_stripe,
         has_trap,
         has_de,
@@ -782,8 +846,11 @@ def _run_grid(
         int(power),
         int(newton_root),
         cart_w,
-        n,
     )
+    if cart_w:
+        _grid_core(*args)
+    else:
+        gpu.iterate(_grid_core, _grid_pixel, *args)
 
 
 class Kernel(Protocol):

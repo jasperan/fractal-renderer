@@ -1,0 +1,819 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fractal explorer</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --paper: #dfe6e1;
+  --lifted: #eef2ef;
+  --ink: #16211f;
+  --muted: #46544f;
+  --accent: #0f5f55;
+  --alarm: #8e2f1c;
+  --gap: 16px;
+  --tap: 36px;
+  --text: "Gill Sans", "Gill Sans Nova", "Gill Sans MT", Optima, Candara, Carlito, "Noto Sans", sans-serif;
+  --digits: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--ink); }
+body { font: 15px/1.35 var(--text); color: var(--ink); }
+button, input { font: inherit; color: inherit; }
+sup { font-size: .62em; line-height: 0; vertical-align: .55em; }
+[hidden] { display: none !important; }
+
+#picture { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
+#picture.dragging { cursor: grabbing; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+#where summary:focus-visible { outline-offset: -5px; }
+#picture:focus-visible { outline: none; }
+/* Two tones, so the ring shows on any picture. */
+body:has(#picture:focus-visible)::after { content: ""; position: fixed; inset: 3px; border: 3px solid var(--paper); outline: 3px solid var(--ink); pointer-events: none; }
+
+.card { position: fixed; background: var(--paper); border: 1px solid var(--ink); border-radius: 3px; }
+
+#where { left: var(--gap); bottom: var(--gap); width: 312px; }
+#where summary { list-style: none; cursor: pointer; padding: 10px 14px; }
+#where summary::-webkit-details-marker { display: none; }
+.kind { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); }
+#state:empty { display: none; }
+#where:not([open]) .kind::after { content: "Center"; text-decoration: underline; }
+#zoom { display: block; font-size: 32px; line-height: 1.15; font-variant-numeric: lining-nums tabular-nums; }
+#scale { display: block; color: var(--muted); min-height: 1.35em; }
+#center { margin: 0; padding: 10px 14px 0; border-top: 1px solid var(--ink); display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; }
+#center dt { color: var(--muted); }
+#center dd { margin: 0; font: 12px/1.45 var(--digits); overflow-wrap: anywhere; max-height: 8.8em; overflow-y: auto; padding-top: 2px; }
+.pair { display: flex; gap: 8px; padding: 10px 14px 14px; }
+.pair button { flex: 1; }
+
+button { min-height: var(--tap); padding: 0 12px; background: var(--lifted); border: 1px solid var(--ink); border-radius: 2px; cursor: pointer; }
+button:hover:not(:disabled, [aria-expanded="true"]) { background: #fff; }
+button:disabled { color: #6b7873; border-color: #8b9792; cursor: default; }
+button[aria-expanded="true"] { background: var(--ink); color: var(--paper); }
+
+#tools { right: var(--gap); bottom: var(--gap); display: flex; gap: 6px; padding: 6px; }
+#tools svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+
+#panel { right: var(--gap); bottom: calc(var(--gap) + var(--tap) + 22px); width: 312px; max-height: calc(100dvh - var(--gap) * 2 - var(--tap) - 22px); overflow-y: auto; padding: 14px; display: grid; gap: 16px; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend, .name { padding: 0; margin-bottom: 6px; color: var(--muted); }
+.choices { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.choices label { position: relative; min-height: var(--tap); display: flex; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid var(--ink); border-radius: 2px; background: var(--lifted); cursor: pointer; }
+.choices input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.choices label:has(:checked) { background: var(--ink); color: var(--paper); }
+.choices label:has(:focus-visible) { outline: 3px solid var(--accent); outline-offset: 2px; }
+.bands { display: flex; width: 35px; height: 18px; flex: none; border: 1px solid var(--ink); }
+.bands i { flex: 1; }
+:checked ~ .bands { border-color: var(--paper); }
+.fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.fields:empty { display: none; }
+.field { display: grid; gap: 4px; color: var(--muted); }
+.field input { width: 100%; min-height: var(--tap); padding: 0 8px; font: 13px var(--digits); color: var(--ink); background: #fff; border: 1px solid var(--ink); border-radius: 2px; }
+.lamp { display: flex; align-items: center; gap: 14px; }
+#light { width: 72px; height: 72px; flex: none; touch-action: none; cursor: grab; border-radius: 50%; display: block; }
+#light circle { fill: var(--lifted); stroke: var(--ink); }
+#light line { stroke: var(--ink); stroke-width: 1.5; }
+#light .sun { fill: var(--ink); }
+.note { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+
+#message { left: 50%; top: var(--gap); transform: translateX(-50%); max-width: min(520px, calc(100vw - 2 * var(--gap))); padding: 9px 14px; overflow-wrap: anywhere; }
+#message.bad { border-color: var(--alarm); color: var(--alarm); }
+
+@media (pointer: coarse) { :root { --tap: 44px; } }
+@media (max-width: 720px) {
+  :root { --gap: 8px; --tap: 44px; }
+  #where { right: var(--gap); width: auto; top: var(--gap); bottom: auto; }
+  #where summary { display: grid; grid-template-columns: auto 1fr; column-gap: 14px; align-items: baseline; padding: 6px 12px; }
+  .kind { grid-column: 2; justify-content: flex-end; }
+  #zoom { font-size: 24px; grid-column: 1; grid-row: 1; }
+  #scale { grid-column: 1 / -1; }
+  #tools { left: var(--gap); }
+  #tools button { flex: 1 1 auto; padding: 0 8px; }
+  #tools svg { margin: auto; }
+  #panel { left: var(--gap); width: auto; max-height: 52dvh; }
+  #message { top: auto; bottom: calc(var(--gap) * 2 + var(--tap) + 14px); width: max-content; }
+}
+</style>
+</head>
+<body>
+<canvas id="picture" tabindex="0" role="img" aria-label="Fractal. Arrow keys pan, plus and minus zoom." aria-describedby="keys"></canvas>
+
+<details id="where" class="card">
+  <summary>
+    <span class="kind"><span id="kind"></span><span id="state"></span></span>
+    <span id="zoom"></span>
+    <span id="scale"></span>
+  </summary>
+  <dl id="center">
+    <dt id="re-name">Re</dt><dd id="re"></dd>
+    <dt id="im-name">Im</dt><dd id="im"></dd>
+  </dl>
+  <div class="pair">
+    <button type="button" id="copy-center">Copy center</button>
+    <button type="button" id="copy-zoom">Copy zoom</button>
+  </div>
+</details>
+
+<form id="panel" class="card" aria-label="Adjust" hidden>
+  <fieldset>
+    <legend>Formula</legend>
+    <div class="choices" id="formulas"></div>
+    <div class="fields" id="numbers"></div>
+  </fieldset>
+  <fieldset>
+    <legend>Look</legend>
+    <div class="choices" id="looks"></div>
+  </fieldset>
+  <div id="lamp">
+    <div class="name" id="light-name">Light</div>
+    <div class="lamp">
+      <svg id="light" viewBox="-40 -40 80 80" tabindex="0" role="slider" aria-labelledby="light-name" aria-valuemin="0" aria-valuemax="359">
+        <circle r="36"/><line x1="0" y1="0"/><circle class="sun" r="6"/>
+      </svg>
+      <div><span id="light-text"></span><p class="note">Drag the dot. Near the rim the light is low, in the middle overhead.</p></div>
+    </div>
+  </div>
+  <div>
+    <label class="field">Iterations <input id="iterations" type="number" min="1" step="1" inputmode="numeric"></label>
+    <p class="note" id="budget" hidden></p>
+  </div>
+  <div>
+    <div class="name">Save this view</div>
+    <div class="pair" style="padding:0">
+      <button type="button" id="save-png">Picture (PNG)</button>
+      <button type="button" id="save-toml">Settings (TOML)</button>
+    </div>
+  </div>
+  <p class="note" id="keys" style="margin:0">Click or scroll to zoom in, Shift-click to zoom out. Keys: arrows pan, + and − zoom, 0 resets, M finds a minibrot, A opens this panel, H hides everything.</p>
+</form>
+
+<nav id="tools" class="card" aria-label="View">
+  <button type="button" id="back" aria-label="Back" title="Back"><svg viewBox="0 0 18 18"><path d="M15 9H3M8 4 3 9l5 5"/></svg></button>
+  <button type="button" id="forward" aria-label="Forward" title="Forward"><svg viewBox="0 0 18 18"><path d="M3 9h12M10 4l5 5-5 5"/></svg></button>
+  <button type="button" id="reset">Reset</button>
+  <button type="button" id="find">Find minibrot</button>
+  <button type="button" id="adjust" aria-expanded="false" aria-controls="panel">Adjust</button>
+</nav>
+
+<div id="message" class="card" role="status" hidden></div>
+
+<script type="application/json" id="settings">__SETTINGS__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const S = JSON.parse($("settings").textContent);
+const canvas = $("picture"), ctx = canvas.getContext("2d", { alpha: false });
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+// What each formula shows first: center, and the width and height to fit.
+const FORMULAS = {
+  mandelbrot: { label: "Mandelbrot", home: ["-0.65", "0", 2.9, 2.6], whole: ["whole set", 2.47], power: 2 },
+  julia: { label: "Julia", home: ["0", "0", 3.3, 2.6], whole: ["whole set", 3], power: 2 },
+  burning_ship: { label: "Burning Ship", home: ["-0.4", "-0.5", 3.6, 3], whole: ["whole ship", 3], power: 2 },
+  newton: { label: "Newton", home: ["0", "0", 3, 3], whole: ["starting view", 3], power: 3 },
+};
+const LOOK_FIELDS = ["formula", "power", "c_re", "c_im", "iterations", "look", "light_azimuth", "light_elevation"];
+
+// ---------------------------------------------------------------- positions
+// The browser never knows where it is, only how far it has moved since the
+// server last said.  A mark is a frame that was on screen: its center (x right,
+// y down) and size, in units of the current frame's height.  Every pan and
+// zoom moves all marks, so the same bookkeeping places old pictures and tells
+// the server the pending move.
+let W = innerWidth, H = innerHeight;
+let look = {};       // LOOK_FIELDS of the current view
+let base;            // mark of the last confirmed view, with its strings
+let good;            // last settings the server accepted
+let pictures = [];   // {image, mark, epoch, tier, seq}
+let flight = null;   // request being answered
+let epoch = 0;       // changes whenever old pictures show something else
+let seq = 0, dirty = false, moves = 0;
+let glide = { x: 0, y: 0, k: 1 };  // eases the drawing toward the true position
+
+const mark = (strings = {}) => ({ x: 0, y: 0, k: 1, ...strings });
+const lg = text => {
+  const [m, e] = String(text).toLowerCase().split("e");
+  const [whole, part = ""] = m.replace("+", "").split(".");
+  const digits = (whole + part).replace(/^0+/, "");
+  const lost = (whole + part).length - digits.length;
+  return Math.log10(Number("0." + digits.slice(0, 17))) + whole.length - lost + Number(e || 0);
+};
+const depth = () => lg(base.zoom) + Math.log10(base.k);
+
+function shift(dx, dy, k) {
+  const marks = new Set(pictures.map(p => p.mark).concat(base));
+  if (flight) marks.add(flight.mark);
+  for (const m of marks) { m.x = m.x * k + dx; m.y = m.y * k + dy; m.k *= k; }
+  moves++;
+}
+
+// Points are in frame heights from the center of the screen.
+function pan(dx, dy, ease = false) {
+  if (ease && !still.matches) { glide.x -= glide.k * dx; glide.y -= glide.k * dy; }
+  shift(dx, dy, 1);
+  moved();
+}
+
+function zoomAt(p, factor, ease = false) {
+  const now = depth();
+  const wanted = Math.min(Math.max(now + Math.log10(factor), Math.log10(0.1)), S.maxZoomLog - 0.01);
+  if (now > S.maxZoomLog - 0.02 && factor > 1) say(`This is as deep as the explorer goes (10^${S.maxZoomLog}).`);
+  const k = 10 ** (wanted - now);
+  const x = p.x * (1 - k), y = p.y * (1 - k);
+  if (ease && !still.matches) {
+    glide.x += glide.k * p.x * (1 - 1 / k);
+    glide.y += glide.k * p.y * (1 - 1 / k);
+    glide.k /= k;
+  }
+  shift(x, y, k);
+  moved();
+}
+
+function moved() { touched(); request(); }
+
+// ------------------------------------------------------------------ drawing
+let drawing = 0, last = 0;
+const redraw = () => { if (!drawing) { last = performance.now(); drawing = requestAnimationFrame(draw); } };
+
+function draw(now) {
+  drawing = 0;
+  const left = Math.exp(-Math.max(now - last, 0) / 55);
+  last = now;
+  const g = glide;
+  if (Math.abs(Math.log(g.k)) > 1e-3) {
+    const x = g.x / (1 - g.k), y = g.y / (1 - g.k);  // the point standing still
+    g.k **= left;
+    g.x = x * (1 - g.k); g.y = y * (1 - g.k);
+  } else if (Math.hypot(g.x, g.y) > 2e-4) {
+    g.k = 1; g.x *= left; g.y *= left;
+  } else glide = { x: 0, y: 0, k: 1 };
+  if (glide.k !== 1 || glide.x || glide.y) drawing = requestAnimationFrame(draw);
+
+  ctx.fillStyle = "#16211f";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingQuality = drawing || pointers.size ? "low" : "high";
+  const h = canvas.height;
+  const density = p => p.image.height / p.mark.k;
+  // The newest finished picture covers everything before it; until there is
+  // one, whatever is sharpest at this scale goes on top.
+  const done = Math.max(-1, ...pictures.filter(p => p.tier === "full" || p.tier === "smooth").map(p => p.seq));
+  pictures.sort((a, b) => (a.seq >= done) - (b.seq >= done) || density(a) - density(b));
+  const placed = pictures.map(({ image, mark: m }) => {
+    const ph = m.k * glide.k * h, pw = ph * image.width / image.height;
+    return {
+      image, pw, ph,
+      x: canvas.width / 2 + (glide.k * m.x + glide.x) * h - pw / 2,
+      y: h / 2 + (glide.k * m.y + glide.y) * h - ph / 2,
+    };
+  });
+  const covers = p => p.x < 1 && p.y < 1 && p.x + p.pw > canvas.width - 1 && p.y + p.ph > h - 1;
+  for (const { image, x, y, pw, ph } of placed.slice(Math.max(0, placed.findLastIndex(covers)))) {
+    if (Math.abs(pw - image.width) < 0.5) ctx.drawImage(image, Math.round(x), Math.round(y));
+    else ctx.drawImage(image, x, y, pw, ph);
+  }
+  showZoom();
+}
+
+function resize() {
+  W = innerWidth; H = innerHeight;
+  const ratio = devicePixelRatio || 1;
+  canvas.width = Math.round(W * ratio); canvas.height = Math.round(H * ratio);
+  redraw();
+}
+
+// ------------------------------------------------------------------- server
+const post = (path, body, signal) => fetch(path, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
+});
+const problem = async reply => (await reply.json()).error;
+
+function body(width, height) {
+  return {
+    ...look, center_re: base.center_re, center_im: base.center_im, zoom: base.zoom,
+    dx: -base.x / base.k * height / width, dy: -base.y / base.k, factor: base.k, width, height,
+  };
+}
+
+function frameSize() {
+  const ratio = Math.min(devicePixelRatio || 1, 2, Math.sqrt(S.maxPixels / (W * H)));
+  return [Math.max(1, Math.floor(W * ratio)), Math.max(1, Math.floor(H * ratio))];
+}
+
+// Records: a JSON line, then as many bytes as it announces.
+async function* records(reply) {
+  const reader = reply.body.getReader();
+  let held = new Uint8Array(0);
+  const more = async () => {
+    const { value, done } = await reader.read();
+    if (done) return false;
+    const joined = new Uint8Array(held.length + value.length);
+    joined.set(held); joined.set(value, held.length);
+    held = joined;
+    return true;
+  };
+  for (;;) {
+    let end;
+    while ((end = held.indexOf(10)) < 0) if (!await more()) return;
+    const head = JSON.parse(new TextDecoder().decode(held.subarray(0, end)));
+    held = held.subarray(end + 1);
+    const size = head.bytes || 0;
+    while (held.length < size) if (!await more()) return;
+    yield [head, held.slice(0, size)];
+    held = held.subarray(size);
+  }
+}
+
+// One request at a time.  A new one replaces the last as soon as that has
+// shown something, so a long gesture keeps getting fresh pictures.
+let retry = 0;
+function request() {
+  dirty = true;
+  redraw();
+  const wait = flight && !flight.shown ? flight.began + 500 - performance.now() : 0;
+  clearTimeout(retry);
+  if (wait > 0) retry = setTimeout(request, wait);
+  else send();
+}
+
+async function send() {
+  dirty = false;
+  if (flight) flight.stop.abort();
+  const mine = flight = { mark: mark(), epoch, seq: ++seq, stop: new AbortController(), shown: false, began: performance.now() };
+  $("state").textContent = "Sharpening";
+  let finished = false;
+  try {
+    const reply = await post("/view", body(...frameSize()), mine.stop.signal);
+    if (!reply.ok) throw new Error(await problem(reply));
+    for await (const [head, bytes] of records(reply)) {
+      if (flight !== mine) return;
+      if (head.error) throw new Error(head.error);
+      if (head.view) {
+        const v = head.view;
+        base = Object.assign(mine.mark, { center_re: v.center_re, center_im: v.center_im, zoom: v.zoom });
+        good = { look: { ...look }, center_re: v.center_re, center_im: v.center_im, zoom: v.zoom };
+        showPlace(v);
+        settle();
+      } else if (head.tier) {
+        const image = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+        if (flight !== mine) return image.close();
+        keep({ image, mark: mine.mark, epoch: mine.epoch, tier: head.tier, seq: mine.seq });
+        mine.shown = true;
+        if (dirty) return request();
+      } else finished = head.done;
+    }
+  } catch (e) {
+    if (flight !== mine || e.name === "AbortError") return;
+    if (e instanceof TypeError) say("The server stopped answering. Start it again, then move the view.", true);
+    else {
+      say(e.message, true);
+      if (base !== mine.mark && !mine.fallback) {  // refused: return to the last view that worked
+        const { look: last, ...place } = good;
+        look = { ...last };
+        jump(place);
+        flight.fallback = true;
+        return;
+      }
+    }
+  }
+  if (flight !== mine) return;
+  flight = null;
+  unfinished = !finished;
+  $("state").textContent = "";
+  if (dirty) request();
+}
+
+// Another window can take the server over; carry on when this one is used again.
+let unfinished = false;
+addEventListener("focus", () => { if (unfinished && !flight) request(); });
+
+function keep(picture) {
+  const stale = p => p.epoch !== picture.epoch || p.mark === picture.mark;
+  pictures = pictures.filter(p => stale(p) ? p.image.close() : true);
+  pictures.push(picture);
+  while (pictures.length > 5) {
+    const oldest = pictures.reduce((a, b) => a.seq < b.seq ? a : b);
+    oldest.image.close();
+    pictures.splice(pictures.indexOf(oldest), 1);
+  }
+  redraw();
+}
+
+// ------------------------------------------------------------------ history
+// Browser history is the history: every view the user rests on is an entry,
+// and its address holds everything needed to restore it.
+const ADDRESS = { f: "formula", p: "power", cr: "c_re", ci: "c_im", n: "iterations", look: "look", az: "light_azimuth", el: "light_elevation" };
+const NUMERIC = new Set(["p", "n", "az", "el"]);
+let entry = history.state?.i ?? 0;
+let newest = Math.max(entry, history.state ? Number(sessionStorage.newest || 0) : 0);
+let touchedAt = 0, waiting = false, timer = 0;
+
+function address() {
+  const q = new URLSearchParams({ re: base.center_re, im: base.center_im, z: base.zoom });
+  for (const [k, name] of Object.entries(ADDRESS)) {
+    if ((k === "cr" || k === "ci") && look.formula !== "julia") continue;
+    if (name === "look" && !look.look) continue;
+    q.set(k, look[name]);
+  }
+  return "#" + q;
+}
+
+function touched() {
+  touchedAt = performance.now();
+  waiting = true;
+  clearTimeout(timer);
+  timer = setTimeout(settle, 650);
+}
+
+function settle(now = false) {
+  if (!waiting || base.x || base.y || base.k !== 1 || dirty) return;
+  if (now !== true && (performance.now() - touchedAt < 600 || pointers.size)) return;
+  waiting = false;
+  if (address() === location.hash) return;
+  history.pushState({ i: ++entry }, "", address());
+  newest = entry;
+  showHistory();
+}
+
+function showHistory() {
+  sessionStorage.newest = newest;
+  $("back").disabled = entry <= 0;
+  $("forward").disabled = entry >= newest;
+}
+
+function restore() {
+  const q = new URLSearchParams(location.hash.slice(1));
+  look = { ...look, look: S.look };
+  for (const [k, name] of Object.entries(ADDRESS)) if (q.has(k)) look[name] = NUMERIC.has(k) ? Number(q.get(k)) : q.get(k);
+  if (!Object.hasOwn(FORMULAS, look.formula)) look.formula = "mandelbrot";
+  jump({ center_re: q.get("re") ?? base.center_re, center_im: q.get("im") ?? base.center_im, zoom: q.get("z") ?? base.zoom });
+}
+
+addEventListener("popstate", () => {
+  if (history.state) entry = history.state.i;
+  else { newest = ++entry; history.replaceState({ i: entry }, ""); }  // an address typed in
+  waiting = false;
+  clearTimeout(timer);
+  showHistory();
+  if (location.hash.length > 1) restore();
+});
+
+// Go somewhere the current pictures are no guide to.
+function jump(strings) {
+  base = mark(strings);
+  glide = { x: 0, y: 0, k: 1 };
+  if (flight) { flight.stop.abort(); flight = null; }
+  epoch++;
+  showControls();
+  request();
+}
+
+function change(fields) {
+  settle(true);
+  Object.assign(look, fields);
+  epoch++;
+  showControls();
+  moved();
+}
+
+// ------------------------------------------------------------------ actions
+function home(formula) {
+  const [re, im, w, h] = FORMULAS[formula].home;
+  return { center_re: re, center_im: im, zoom: Math.min(3 / h, 3 * W / H / w).toPrecision(3) };
+}
+
+function reset() {
+  settle(true);
+  look.iterations = S.defaults.iterations;
+  jump(home(look.formula));
+  touched();
+}
+
+function choose(formula) {
+  settle(true);
+  look.formula = formula;
+  look.power = FORMULAS[formula].power;
+  look.iterations = S.defaults.iterations;
+  jump(home(formula));
+  touched();
+}
+
+async function findMinibrot() {
+  if ($("find").disabled) return;
+  settle(true);
+  const at = moves, button = $("find");
+  button.disabled = true;
+  try {
+    const reply = await post("/minibrot", body(...frameSize()));
+    if (!reply.ok) throw new Error(await problem(reply));
+    const { period, view } = await reply.json();
+    if (moves !== at) return;
+    look.iterations = view.iterations;
+    jump(view);
+    touched();
+    say(`Minibrot of period ${period.toLocaleString("en")}`);
+  } catch (e) {
+    say(e.message.replace(/^./, c => c.toUpperCase()), true);
+    request();
+  } finally {
+    showControls();
+  }
+}
+
+function savedSize() {
+  const k = 3840 / Math.max(W, H);
+  return [Math.max(1, Math.round(W * k)), Math.max(1, Math.round(H * k))];
+}
+
+function download(data, type) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([data], { type: type === "png" ? "image/png" : "application/toml" }));
+  const d = depth(), e = Math.floor(d);
+  link.download = `${look.formula}-${(10 ** (d - e)).toFixed(1)}e${e}.${type}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+async function saveToml() {
+  try {
+    const reply = await post("/toml", body(...savedSize()));
+    if (!reply.ok) throw new Error(await problem(reply));
+    download(await reply.text(), "toml");
+    say("Settings saved. Render them with fractal-renderer render FILE.");
+  } catch (e) { say(e.message, true); }
+}
+
+let saving = null;
+async function savePng() {
+  if (saving) return saving.abort();
+  const mine = saving = new AbortController();
+  const button = $("save-png"), [w, h] = savedSize();
+  button.textContent = "Cancel 0%";
+  try {
+    const reply = await post("/png", body(w, h), mine.signal);
+    if (!reply.ok) throw new Error(await problem(reply));
+    let data = null;
+    for await (const [head, bytes] of records(reply)) {
+      if (head.error) throw new Error(head.error);
+      if (head.progress) button.textContent = `Cancel ${Math.floor(head.progress * 100)}%`;
+      if (head.done) data = bytes;
+    }
+    if (!data) throw new Error("The picture was cut off. Save it again.");
+    download(data, "png");
+    say(`Picture saved, ${w} × ${h}`);
+  } catch (e) {
+    if (e.name !== "AbortError") say(e.message, true);
+  } finally {
+    saving = null;
+    button.textContent = "Picture (PNG)";
+  }
+}
+
+async function copy(text, what) {
+  try { await navigator.clipboard.writeText(text); say(`${what} copied`); }
+  catch { say("The browser blocked copying. Select the text instead.", true); }
+}
+
+let hush = 0;
+function say(text, bad = false) {
+  const box = $("message");
+  box.textContent = text;
+  box.classList.toggle("bad", bad);
+  box.hidden = false;
+  clearTimeout(hush);
+  hush = setTimeout(() => { box.hidden = true; }, bad ? 9000 : 4000);
+}
+
+// ----------------------------------------------------------------- readouts
+function number(log) {  // short human number from its logarithm
+  if (log < 6) return Number((10 ** log).toPrecision(3)).toLocaleString("en", { maximumSignificantDigits: 3 });
+  if (log < 9) return `${(10 ** (log - 6)).toPrecision(3)} million`;
+  if (log < 12) return `${(10 ** (log - 9)).toPrecision(3)} billion`;
+  return power(log);
+}
+function power(log) {
+  let e = Math.floor(log), m = (10 ** (log - e)).toFixed(2);
+  if (m === "10.00") { m = "1.00"; e++; }
+  return `${m} × 10<sup>${e}</sup>`;
+}
+
+let shownZoom = "";
+function showZoom() {
+  const d = depth(), key = `${d.toFixed(4)} ${H} ${look.formula}`;
+  if (key === shownZoom) return;
+  shownZoom = key;
+  $("zoom").innerHTML = d < 4 ? number(d) + "×" : power(d);
+  // CSS defines 96 pixels to the inch.
+  const [what, width] = FORMULAS[look.formula].whole;
+  const meters = d + Math.log10(width / 3 * H * 0.0254 / 96);
+  const size =
+    meters < 0 ? number(meters + 2) + " cm" :
+    meters < 3 ? number(meters) + " m" :
+    meters < 11.17 ? number(meters - 3) + " km" :
+    meters < 15.98 ? number(meters - 11.17) + " times the distance to the Sun" :
+    meters < 26.94 ? number(meters - 15.98) + " light-years" :
+    number(meters - 26.94) + " observable universes";
+  $("scale").innerHTML = `The ${what} would be ${size} wide`;
+  document.title = `${FORMULAS[look.formula].label} ${d < 4 ? number(d) : (10 ** (d % 1)).toFixed(1) + "e" + Math.floor(d)}`;
+}
+
+function showPlace(view) {
+  $("re").textContent = view.center_re;
+  $("im").textContent = view.center_im;
+  const raised = view.effective_iterations > view.iterations;
+  $("budget").hidden = !raised;
+  $("budget").textContent = raised ? `Raised to ${view.effective_iterations.toLocaleString("en")} at this depth.` : "";
+}
+
+const NUMBERS = {
+  c_re: { label: "c, real part", type: "text", for: ["julia"] },
+  c_im: { label: "c, imaginary part", type: "text", for: ["julia"] },
+  power: { label: "Power", type: "number", for: ["newton", "mandelbrot", "julia"] },
+};
+
+function choices(box, name, options, pick) {
+  for (const { value, label, bands } of options) {
+    const item = document.createElement("label"), input = document.createElement("input");
+    Object.assign(input, { type: "radio", name, value });
+    input.addEventListener("change", () => pick(value));
+    item.append(input);
+    if (bands) {
+      const strip = document.createElement("span");
+      strip.className = "bands";
+      for (const color of bands) strip.append(Object.assign(document.createElement("i"), { style: `background:${color}` }));
+      item.append(strip);
+    }
+    item.append(label);
+    box.append(item);
+  }
+}
+
+function build() {
+  choices($("formulas"), "formula", Object.entries(FORMULAS).map(([value, f]) => ({ value, label: f.label })), choose);
+  choices($("looks"), "look", S.looks.map(l => ({
+    value: l.name, label: l.name ? l.name[0].toUpperCase() + l.name.slice(1) : "From file", bands: l.bands,
+  })), name => {
+    const l = S.looks.find(l => l.name === name);
+    change({ look: name, light_azimuth: l.azimuth, light_elevation: l.elevation });
+  });
+  for (const [name, n] of Object.entries(NUMBERS)) {
+    const label = Object.assign(document.createElement("label"), { className: "field", id: `for-${name}` });
+    const input = Object.assign(document.createElement("input"), { type: n.type, id: name, autocomplete: "off", spellcheck: false });
+    if (n.type === "number") Object.assign(input, { min: 2, max: S.maxPower, step: 1 });
+    input.addEventListener("change", () => {
+      if (n.type === "text") change({ [name]: input.value.trim() });
+      else if (input.value && input.reportValidity()) change({ [name]: Number(input.value) });
+    });
+    label.append(n.label, input);
+    $("numbers").append(label);
+  }
+  $("iterations").max = S.maxIterations;
+  $("iterations").addEventListener("change", e => {
+    if (e.target.value && e.target.reportValidity()) change({ iterations: Number(e.target.value) });
+  });
+}
+
+function showControls() {
+  for (const input of document.querySelectorAll("[name=formula]")) input.checked = input.value === look.formula;
+  for (const input of document.querySelectorAll("[name=look]")) input.checked = input.value === look.look;
+  for (const [name, n] of Object.entries(NUMBERS)) {
+    $(`for-${name}`).hidden = !n.for.includes(look.formula);
+    $(name).value = look[name];
+  }
+  $("iterations").value = look.iterations;
+  $("kind").textContent = FORMULAS[look.formula]?.label ?? "";
+  $("lamp").hidden = !S.looks.find(l => l.name === look.look)?.lit;
+  const possible = look.formula === "mandelbrot" && look.power === 2;
+  $("find").disabled = !possible;
+  $("find").title = possible ? "" : "Only in the Mandelbrot set of power 2";
+  const a = look.light_azimuth * Math.PI / 180, r = 30 * Math.cos(look.light_elevation * Math.PI / 180);
+  const x = r * Math.cos(a), y = -r * Math.sin(a);
+  $("light").querySelector("line").setAttribute("x2", x);
+  $("light").querySelector("line").setAttribute("y2", y);
+  $("light").querySelector(".sun").setAttribute("transform", `translate(${x} ${y})`);
+  const text = `From ${compass(look.light_azimuth)}, ${Math.round(look.light_elevation)}° high`;
+  $("light-text").textContent = text;
+  $("light").setAttribute("aria-valuenow", Math.round((look.light_azimuth % 360 + 360) % 360));
+  $("light").setAttribute("aria-valuetext", text);
+  shownZoom = "";
+}
+const compass = a => ["the right", "the top right", "the top", "the top left", "the left", "the bottom left", "the bottom", "the bottom right"][Math.round((a % 360 + 360) % 360 / 45) % 8];
+
+// ------------------------------------------------------------------- input
+const pointers = new Map();
+let path = 0, fingers = 0, shiftKey = false;
+const at = e => ({ x: (e.clientX - W / 2) / H, y: (e.clientY - H / 2) / H });
+
+canvas.addEventListener("pointerdown", e => {
+  if (e.button) return;
+  canvas.setPointerCapture(e.pointerId);
+  if (!pointers.size) { path = 0; fingers = 0; }
+  pointers.set(e.pointerId, at(e));
+  fingers = Math.max(fingers, pointers.size);
+  shiftKey = e.shiftKey;
+});
+canvas.addEventListener("pointermove", e => {
+  const before = pointers.get(e.pointerId);
+  if (!before) return;
+  const now = at(e);
+  path += Math.hypot(now.x - before.x, now.y - before.y) * H;
+  if (path < 5 && fingers === 1) return;  // still a click
+  canvas.classList.add("dragging");
+  const other = [...pointers].find(([id]) => id !== e.pointerId)?.[1];
+  pointers.set(e.pointerId, now);
+  if (!other) return pan(now.x - before.x, now.y - before.y);
+  const spread = p => Math.hypot(p.x - other.x, p.y - other.y) || 1e-3;
+  pan((now.x - before.x) / 2, (now.y - before.y) / 2);
+  zoomAt({ x: (now.x + other.x) / 2, y: (now.y + other.y) / 2 }, spread(now) / spread(before));
+});
+function lift(e) {
+  if (!pointers.delete(e.pointerId)) return;
+  if (pointers.size) return;
+  canvas.classList.remove("dragging");
+  if (e.type === "pointerup" && path < 5 && fingers === 1) zoomAt(at(e), shiftKey ? 0.5 : 2, true);
+  else if (path >= 5) touched();
+}
+canvas.addEventListener("pointerup", lift);
+canvas.addEventListener("pointercancel", lift);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const pixels = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? H : 1);
+  zoomAt(at(e), Math.exp(-Math.min(Math.max(pixels, -400), 400) * (e.ctrlKey ? 0.01 : 0.002)), true);
+}, { passive: false });
+
+function aim(e) {
+  const box = $("light").getBoundingClientRect();
+  const x = (e.clientX - box.left - box.width / 2) / (box.width * 30 / 80);
+  const y = (box.top + box.height / 2 - e.clientY) / (box.height * 30 / 80);
+  const elevation = Math.max(5, Math.acos(Math.min(1, Math.hypot(x, y))) * 180 / Math.PI);
+  change({ light_azimuth: Math.round((Math.atan2(y, x) * 180 / Math.PI + 360) % 360), light_elevation: Math.round(elevation) });
+}
+$("light").addEventListener("pointerdown", e => { $("light").setPointerCapture(e.pointerId); aim(e); });
+$("light").addEventListener("pointermove", e => { if ($("light").hasPointerCapture(e.pointerId)) aim(e); });
+$("light").addEventListener("keydown", e => {
+  const turn = { ArrowLeft: 5, ArrowRight: -5 }[e.key], rise = { ArrowUp: 5, ArrowDown: -5 }[e.key];
+  if (!turn && !rise) return;
+  e.preventDefault();
+  change({
+    light_azimuth: (look.light_azimuth + (turn || 0) + 360) % 360,
+    light_elevation: Math.min(90, Math.max(5, look.light_elevation + (rise || 0))),
+  });
+});
+
+const cards = ["where", "tools", "panel"];
+let open = false;
+function adjust(show = !open) {
+  open = show;
+  $("panel").hidden = !open;
+  $("adjust").setAttribute("aria-expanded", open);
+}
+function hide() {
+  const hidden = !$("tools").hidden;
+  for (const id of cards) $(id).hidden = hidden || (id === "panel" && !open);
+  if (hidden) { say("Press H to bring the controls back"); canvas.focus(); }
+}
+
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Escape" && open) { adjust(false); return $("adjust").focus(); }
+  if (e.target.matches("input, [role=slider], dd")) return;
+  const step = 0.15, middle = { x: 0, y: 0 };
+  const act = {
+    ArrowLeft: () => pan(step, 0, true), ArrowRight: () => pan(-step, 0, true),
+    ArrowUp: () => pan(0, step, true), ArrowDown: () => pan(0, -step, true),
+    "+": () => zoomAt(middle, 1.5, true), "=": () => zoomAt(middle, 1.5, true), "-": () => zoomAt(middle, 1 / 1.5, true),
+    0: reset, m: findMinibrot, a: () => adjust(), h: hide,
+  }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+  if (act) { e.preventDefault(); act(); }
+});
+
+$("back").onclick = () => { settle(true); history.back(); };
+$("forward").onclick = () => history.forward();
+$("reset").onclick = reset;
+$("find").onclick = findMinibrot;
+$("adjust").onclick = () => adjust();
+$("save-png").onclick = savePng;
+$("save-toml").onclick = saveToml;
+$("copy-center").onclick = () => copy(`${base.center_re},${base.center_im}`, "Center");
+$("copy-zoom").onclick = () => copy(base.zoom, "Zoom");
+$("panel").onsubmit = e => e.preventDefault();
+addEventListener("resize", () => { resize(); request(); });
+
+// ------------------------------------------------------------------- start
+const start = S.start ?? { ...S.defaults, ...home("mandelbrot") };
+look = Object.fromEntries(LOOK_FIELDS.map(name => [name, start[name]]));
+look.look = S.look;
+base = mark({ center_re: start.center_re, center_im: start.center_im, zoom: start.zoom });
+good = { look: { ...look }, center_re: base.center_re, center_im: base.center_im, zoom: base.zoom };
+$("where").open = innerWidth > 720;
+build();
+resize();
+if (location.hash.length > 1) restore();
+else { showControls(); request(); }
+history.replaceState({ i: entry }, "", location.hash.length > 1 ? location.hash : address());
+showHistory();
+</script>
+</body>
+</html>
