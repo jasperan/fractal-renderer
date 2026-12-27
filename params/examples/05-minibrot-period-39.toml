@@ -1,0 +1,14 @@
+# A complete copy of the set in seahorse valley
+[view]
+center_re = "-0.743642301657885946118597319433777835874198977"
+center_im = "0.131826519812594723499193012305519151310169162"
+zoom = "312207.91"
+iterations = 5000
+
+[color]
+look = "garnet"
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4

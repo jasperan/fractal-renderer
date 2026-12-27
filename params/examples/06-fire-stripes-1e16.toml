@@ -1,0 +1,15 @@
+# Orbit-angle stripes under relief lighting
+[view]
+center_re = "-0.100913953387956945430438984120468973425421611"
+center_im = "0.956382331882311135392686611779550007436568724"
+zoom = "8.0839674e+16"
+iterations = 7560
+
+[color]
+look = "garnet"
+mode = "stripe_average"
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4

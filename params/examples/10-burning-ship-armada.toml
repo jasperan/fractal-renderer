@@ -1,0 +1,17 @@
+# The armada on the Burning Ship antenna
+[kernel]
+formula = "burning_ship"
+
+[view]
+center_re = "-1.7620"
+center_im = "-0.0330"
+zoom = "24"
+iterations = 3000
+
+[color]
+look = "garnet"
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4

@@ -1,0 +1,14 @@
+# The whole set, smooth to the last filament
+[view]
+center_re = "-0.68"
+center_im = "0"
+zoom = ".95"
+iterations = 4000
+
+[color]
+look = "porcelain"
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4

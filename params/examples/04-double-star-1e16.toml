@@ -1,0 +1,14 @@
+# Eightfold star between two spiral galaxies
+[view]
+center_re = "-0.743646014257429328329836394547710241332698591"
+center_im = "0.131822897070354663990499835762364086598059319"
+zoom = "2.1685059e+16"
+iterations = 22500
+
+[color]
+look = "verdigris"
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4

@@ -1,0 +1,20 @@
+# Julia set, c = -0.8 + 0.156i
+[kernel]
+formula = "julia"
+c_re = "-0.8"
+c_im = "0.156"
+
+[view]
+center_re = "0"
+center_im = "0"
+zoom = "1.32"
+iterations = 3000
+
+[color]
+look = "garnet"
+edge_strength = 0.45
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4

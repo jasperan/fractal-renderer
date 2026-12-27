@@ -1,0 +1,14 @@
+# Gold on lacquer: colored by distance to the set
+[view]
+center_re = "-1.76877221600208560990084321757385104694903145"
+center_im = "0.00177324545773523721543057416269917908677238640"
+zoom = "6.152808e+13"
+iterations = 13380
+
+[color]
+look = "gilded"
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4

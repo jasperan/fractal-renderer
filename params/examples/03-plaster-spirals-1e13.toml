@@ -1,0 +1,14 @@
+# Relief lighting alone, almost no color
+[view]
+center_re = "0.286940962740412863920133089126325977453698888"
+center_im = "0.0142861460508242117408189372799901170130853677"
+zoom = "2.1198818e+13"
+iterations = 12960
+
+[color]
+look = "plaster"
+
+[render]
+width = 1920
+height = 1080
+aa_samples = 4
